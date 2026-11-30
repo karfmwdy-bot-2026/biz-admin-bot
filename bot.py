@@ -102,6 +102,7 @@ MENU = [
     [("games", "الألعاب", "primary"), ("bio", "اختيار النبذة", "primary")],
     [("wipe", "مسح رسائل العملاء", "danger"), ("auto", "النشر التلقائي", "primary")],
     [("colors", "تلوين الأزرار", "primary")],
+    [("admin", "لوحة الأدمن", "primary")],
 ]
 STYLES = ["primary", "success", "danger", ""]
 STYLE_NAME = {"primary": "🔵 أزرق", "success": "🟢 أخضر", "danger": "🔴 أحمر", "": "⚪ عادي"}
@@ -162,6 +163,7 @@ KINDS = {
     "methods": ("method", "🏦 طرق التحويل", "ابعت اسم الطريقة (مثال: انستا باي)", True),
     "banned": ("banned", "🚫 الكلمات الممنوعة", "ابعت الكلمة الممنوعة (أو أكتر، كل واحدة في سطر)", False),
     "muted": ("muted", "🔇 المكتومين", "ابعت رقم ID العميل اللي عاوز تكتمه", False),
+    "bans": ("userban", "⛔ المحظورين", "ابعت رقم ID العميل اللي عاوز تحظره", False),
 }
 
 
@@ -173,6 +175,8 @@ def show_list(chat, mid, key):
         t += "بتتحذف الرسالة وبيتحذر العضو (في الجروبات اللي البوت أدمن فيها وفي شات البزنس).\n\n"
     if kind == "muted":
         t += "رسائل المكتومين بتتجاهل وتتحذف في شات البزنس.\n\n"
+    if kind == "userban":
+        t += "المحظور البوت مبيرد عليه خالص، وبيتطرد من الجروبات اللي البوت أدمن فيها.\n\n"
     if kind == "cmd":
         pass
     t += "\n".join(("• " + r["k"] + ((" ← " + r["v"][:40]) if has_v else "")) for r in rows) or "لا يوجد بعد."
@@ -368,6 +372,17 @@ def show(chat, mid, key):
              f"ربط البزنس: {'متصل' if get('bc_id') and flag('bc_on','1') else 'غير متصل'}\n"
              f"العملاء: {n}\nجدد آخر 24 ساعة: {d}\nحاجبين البوت: {b}\nالبوت: {'مفعّل' if flag('enabled','1') else 'معطّل'}")
         return edit(chat, mid, t, BACK)
+    if key == "admin":
+        on = flag("enabled", "1")
+        t = (f"👑 لوحة الأدمن\nالأدمن: {ADMIN_ID}\nالبوت: {'مفعّل' if on else 'معطّل'}\n"
+             f"رصد الحذف والتعديل: {'شغال' if flag('watch') else 'واقف'}\n"
+             f"الاشتراك الإجباري: {get('forced_ch') or 'غير مفعّل'}\n"
+             f"النشر التلقائي: {'شغال' if flag('auto_on') else 'واقف'}\n"
+             f"العملاء: {len(customers())} | محظورين: {len(items('userban'))} | مكتومين: {len(items('muted'))}")
+        kb = [[btn("⛔ حظر / فك حظر", "m:bans", "danger"), btn("🔇 كتم / فك كتم", "m:muted", "primary")],
+              [btn("🟢 تشغيل البوت" if not on else "⛔ إيقاف البوت", "adm_toggle", "success" if not on else "danger")],
+              [btn("📊 الإحصائيات", "m:acct", "primary"), btn("🔄 تحديث", "m:admin", "success")]]
+        return edit(chat, mid, t, kb + BACK)
     if key == "sub":
         return edit(chat, mid, "💎 الاشتراك\nدي نسخة خاصة بيك، مفيش اشتراك ولا مدة تجربة.", BACK)
     if key == "games":
@@ -463,6 +478,8 @@ def handle_callback(cb):
     if d == "wipe_go":
         n = wipe_customers()
         return edit(chat, mid, f"🗑 تم مسح {n} رسالة.", BACK)
+    if d == "adm_toggle":
+        put("enabled", "0" if flag("enabled", "1") else "1"); return show(chat, mid, "admin")
     if d == "bc_go":
         st = get_state(uid) or ""
         if st.startswith("bcgo:"):
@@ -569,12 +586,20 @@ def is_muted(uid):
     return any(r["k"] == str(uid) for r in items("muted"))
 
 
+def is_banned(uid):
+    return any(r["k"] == str(uid) for r in items("userban"))
+
+
 def handle_message(m):
     chat = m["chat"]
     u = m.get("from", {})
     uid = u.get("id", 0)
     text = m.get("text") or m.get("caption") or ""
     if chat["type"] in ("group", "supergroup"):
+        if uid != ADMIN_ID and is_banned(uid):
+            api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
+            api("banChatMember", chat_id=chat["id"], user_id=uid)
+            return
         if uid != ADMIN_ID and flag("enabled", "1") and (is_muted(uid) or violates(m, text)):
             api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
             if not is_muted(uid):
@@ -590,7 +615,7 @@ def handle_message(m):
     new = register(u)
     if not flag("enabled", "1") and uid != ADMIN_ID:
         return
-    if is_muted(uid):
+    if is_muted(uid) or is_banned(uid):
         return
     if not is_forced_ok(uid):
         ch = get("forced_ch")
@@ -633,7 +658,7 @@ def handle_business_message(m, edited=False):
     if not flag("enabled", "1"):
         return
     new = register(u)
-    if is_muted(uid) or violates(m, text):
+    if is_muted(uid) or is_banned(uid) or violates(m, text):
         api("deleteBusinessMessages", business_connection_id=bc, message_ids=[m["message_id"]])
         return
     if new and get("welcome", DEFAULT_WELCOME):
