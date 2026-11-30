@@ -607,6 +607,10 @@ def handle_message(m):
         return
     if chat["type"] != "private":
         return
+    print("[msg] private from", uid, u.get("username", ""), "admin" if uid == ADMIN_ID else "customer", flush=True)
+    if text.startswith("/id"):
+        send(uid, f"رقم الـ ID بتاعك: {uid}")
+        return
     if uid == ADMIN_ID:
         if text.startswith("/start") or text.startswith("/admin"):
             set_state(uid, None); return home(uid)
