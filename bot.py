@@ -2,8 +2,10 @@ import os, json, time, ast, operator, sqlite3, threading, datetime, requests
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "8455955053"))
+CTX = threading.local()
+BOT_USERNAME = ""
 API = f"https://api.telegram.org/bot{TOKEN}/"
-DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "biz.db")
+DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "biz2.db")
 try:
     from zoneinfo import ZoneInfo
     TZ = ZoneInfo("Africa/Cairo")
@@ -21,23 +23,31 @@ def db():
 def init():
     c = db()
     c.executescript("""
-    CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, username TEXT, joined INTEGER, blocked INTEGER DEFAULT 0);
-    CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
-    CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, k TEXT, v TEXT, UNIQUE(kind,k));
+    CREATE TABLE IF NOT EXISTS owners(id INTEGER PRIMARY KEY, name TEXT, joined INTEGER);
+    CREATE TABLE IF NOT EXISTS users(owner INTEGER, id INTEGER, name TEXT, username TEXT, joined INTEGER, blocked INTEGER DEFAULT 0, PRIMARY KEY(owner,id));
+    CREATE TABLE IF NOT EXISTS settings(owner INTEGER, k TEXT, v TEXT, PRIMARY KEY(owner,k));
+    CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER, kind TEXT, k TEXT, v TEXT, UNIQUE(owner,kind,k));
     CREATE TABLE IF NOT EXISTS state(uid INTEGER PRIMARY KEY, st TEXT);
+    CREATE TABLE IF NOT EXISTS ctx(uid INTEGER PRIMARY KEY, owner INTEGER);
+    CREATE TABLE IF NOT EXISTS conns(bc TEXT PRIMARY KEY, owner INTEGER, enabled INTEGER DEFAULT 1);
+    CREATE TABLE IF NOT EXISTS groups(chat INTEGER PRIMARY KEY, owner INTEGER);
     CREATE TABLE IF NOT EXISTS bmsgs(bc TEXT, chat INTEGER, mid INTEGER, uid INTEGER, text TEXT, ts INTEGER, PRIMARY KEY(bc,chat,mid));
-    CREATE TABLE IF NOT EXISTS sched(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, text TEXT, done INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS sched(id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER, at INTEGER, text TEXT, done INTEGER DEFAULT 0);
     """)
     c.commit(); c.close()
 
 
+def OWN():
+    return CTX.owner
+
+
 def get(k, d=""):
-    c = db(); r = c.execute("SELECT v FROM settings WHERE k=?", (k,)).fetchone(); c.close()
+    c = db(); r = c.execute("SELECT v FROM settings WHERE owner=? AND k=?", (OWN(), k)).fetchone(); c.close()
     return r["v"] if r else d
 
 
 def put(k, v):
-    c = db(); c.execute("REPLACE INTO settings VALUES(?,?)", (k, str(v))); c.commit(); c.close()
+    c = db(); c.execute("REPLACE INTO settings VALUES(?,?,?)", (OWN(), k, str(v))); c.commit(); c.close()
 
 
 def flag(k, d="0"):
@@ -45,7 +55,7 @@ def flag(k, d="0"):
 
 
 def items(kind):
-    c = db(); r = c.execute("SELECT id,k,v FROM items WHERE kind=? ORDER BY id", (kind,)).fetchall(); c.close()
+    c = db(); r = c.execute("SELECT id,k,v FROM items WHERE owner=? AND kind=? ORDER BY id", (OWN(), kind)).fetchall(); c.close()
     return r
 
 
@@ -126,6 +136,8 @@ def main_kb():
     kb = []
     for row in MENU:
         r = []
+        if row[0][0] == "admin" and OWN() != ADMIN_ID:
+            continue
         for key, label, st in row:
             t = label + ICON
             if key == "forced":
@@ -140,9 +152,9 @@ def main_kb():
 
 
 def header():
-    bc = get("bc_id")
-    link = "🔔 متصل" if bc and flag("bc_on", "1") else "🔕 غير متصل (اربط البوت من إعدادات تيليجرام بزنس)"
-    return f"حالة الربط: {link}\n💎 الصلاحية: نسخة خاصة بدون اشتراك\n\n💬 اختر من القائمة"
+    bc = owner_bc()
+    link = "🔔 متصل" if bc else "🔕 غير متصل (اربط البوت من إعدادات تيليجرام بزنس)"
+    return f"حالة الربط: {link}\n💎 الصلاحية: مجاني\n\n💬 اختر من القائمة"
 
 
 def home(chat, mid=None):
@@ -154,6 +166,62 @@ def home(chat, mid=None):
 
 BACK = [[btn("⬅️ رجوع", "home", "primary")]]
 
+def get_ctx(uid):
+    c = db(); r = c.execute("SELECT owner FROM ctx WHERE uid=?", (uid,)).fetchone(); c.close()
+    return r["owner"] if r else None
+
+
+def set_ctx(uid, owner):
+    c = db()
+    if owner is None:
+        c.execute("DELETE FROM ctx WHERE uid=?", (uid,))
+    else:
+        c.execute("REPLACE INTO ctx VALUES(?,?)", (uid, owner))
+    c.commit(); c.close()
+
+
+def owner_bc():
+    c = db(); r = c.execute("SELECT bc FROM conns WHERE owner=? AND enabled=1", (OWN(),)).fetchone(); c.close()
+    return r["bc"] if r else None
+
+
+def gget(k, d=""):
+    c = db(); r = c.execute("SELECT v FROM settings WHERE owner=0 AND k=?", (k,)).fetchone(); c.close()
+    return r["v"] if r else d
+
+
+def gput(k, v):
+    c = db(); c.execute("REPLACE INTO settings VALUES(0,?,?)", (k, str(v))); c.commit(); c.close()
+
+
+def g_has(kind, uid):
+    c = db(); r = c.execute("SELECT 1 FROM items WHERE owner=0 AND kind=? AND k=?", (kind, str(uid))).fetchone(); c.close()
+    return r is not None
+
+
+def g_banned(uid):
+    return uid != ADMIN_ID and g_has("gban", uid)
+
+
+def g_muted(uid):
+    return uid != ADMIN_ID and g_has("gmute", uid)
+
+
+def closed_msg(uid):
+    """Text shown to a non-admin panel user when the bot is closed or in maintenance, else None."""
+    if uid == ADMIN_ID:
+        return None
+    if gget("maint") == "1":
+        return gget("maint_msg") or "🛠 البوت في صيانة دلوقتي، ارجع بعد شوية."
+    if gget("open", "1") != "1":
+        return "🔒 البوت مقفول حالياً."
+    return None
+
+
+def g_blocked(uid):
+    return uid != ADMIN_ID and (g_banned(uid) or g_muted(uid) or closed_msg(uid) is not None)
+
+
 DEFAULT_WELCOME = "أهلاً بيك {name} 👋\nاكتب سؤالك أو اختار من القايمة."
 
 KINDS = {
@@ -163,6 +231,8 @@ KINDS = {
     "methods": ("method", "🏦 طرق التحويل", "ابعت اسم الطريقة (مثال: انستا باي)", True),
     "banned": ("banned", "🚫 الكلمات الممنوعة", "ابعت الكلمة الممنوعة (أو أكتر، كل واحدة في سطر)", False),
     "muted": ("muted", "🔇 المكتومين", "ابعت رقم ID العميل اللي عاوز تكتمه", False),
+    "gbans": ("gban", "⛔ المحظورين من البوت كله", "ابعت رقم ID الشخص اللي عاوز تحظره من البوت", False),
+    "gmutes": ("gmute", "🔇 المكتومين من البوت كله", "ابعت رقم ID الشخص اللي عاوز تكتمه", False),
     "bans": ("userban", "⛔ المحظورين", "ابعت رقم ID العميل اللي عاوز تحظره", False),
 }
 
@@ -175,12 +245,20 @@ def show_list(chat, mid, key):
         t += "بتتحذف الرسالة وبيتحذر العضو (في الجروبات اللي البوت أدمن فيها وفي شات البزنس).\n\n"
     if kind == "muted":
         t += "رسائل المكتومين بتتجاهل وتتحذف في شات البزنس.\n\n"
+    if kind == "gban":
+        t += "المحظور مبيقدرش يستخدم البوت خالص وبيتطرد من الجروبات المربوطة.\n\n"
+    if kind == "gmute":
+        t += "المكتوم البوت بيتجاهله ومبيرد عليه.\n\n"
     if kind == "userban":
         t += "المحظور البوت مبيرد عليه خالص، وبيتطرد من الجروبات اللي البوت أدمن فيها.\n\n"
     if kind == "cmd":
         pass
     t += "\n".join(("• " + r["k"] + ((" ← " + r["v"][:40]) if has_v else "")) for r in rows) or "لا يوجد بعد."
     kb = [[btn("➕ إضافة", "add:" + key, "success")]]
+    if key == "muted":
+        kb.append([btn("⛔ المحظورين", "m:bans", "danger")])
+    if key == "bans":
+        kb.append([btn("🔇 المكتومين", "m:muted", "primary")])
     for r in rows:
         kb.append([btn("🗑 " + r["k"][:30], f"del:{key}:{r['id']}", "danger")])
     edit(chat, mid, t, kb + BACK)
@@ -237,11 +315,12 @@ def rates_text():
 
 
 def customers():
-    c = db(); r = [x["id"] for x in c.execute("SELECT id FROM users WHERE blocked=0")]; c.close()
+    c = db(); r = [x["id"] for x in c.execute("SELECT id FROM users WHERE owner=? AND blocked=0", (OWN(),))]; c.close()
     return r
 
 
-def do_broadcast(text):
+def do_broadcast(owner, text):
+    CTX.owner = owner
     ok = fail = 0
     for uid in customers():
         r = api("sendMessage", chat_id=uid, text=text)
@@ -250,9 +329,9 @@ def do_broadcast(text):
         else:
             fail += 1
             if r.get("error_code") in (403, 400):
-                c = db(); c.execute("UPDATE users SET blocked=1 WHERE id=?", (uid,)); c.commit(); c.close()
+                c = db(); c.execute("UPDATE users SET blocked=1 WHERE owner=? AND id=?", (owner, uid)); c.commit(); c.close()
         time.sleep(0.05)
-    send(ADMIN_ID, f"✅ الإذاعة خلصت\nوصلت: {ok}\nفشلت: {fail}")
+    send(owner, f"✅ الإذاعة خلصت\nوصلت: {ok}\nفشلت: {fail}")
 
 
 def customer_cmds(uid, text, bc=None, chat=None):
@@ -298,7 +377,7 @@ def violates(m, text):
 
 def is_forced_ok(uid):
     ch = get("forced_ch")
-    if not ch or uid == ADMIN_ID:
+    if not ch or uid == OWN():
         return True
     r = api("getChatMember", chat_id=ch, user_id=uid)
     return r.get("ok") and r["result"]["status"] in ("member", "administrator", "creator", "restricted")
@@ -333,7 +412,7 @@ def show(chat, mid, key):
         t = "رسالة الترحيب الحالية:\n\n" + get("welcome", DEFAULT_WELCOME) + "\n\n(استخدم {name} لاسم العميل)"
         return edit(chat, mid, t, [[btn("✏️ تعديل", "set:welcome", "primary")]] + BACK)
     if key == "calc":
-        set_state(ADMIN_ID, "calc")
+        set_state(OWN(), "calc")
         return edit(chat, mid, "🧮 ابعت العملية الحسابية (مثال: 25*4+10). العملاء يقدروا يستخدموا /calc كمان.", BACK)
     if key == "media":
         return edit(chat, mid, "🎞 إدارة الميديا\nاضغط لمنع/السماح (بيتحذف من العملاء في شات البزنس والجروبات):", media_kb())
@@ -350,14 +429,20 @@ def show(chat, mid, key):
     if key == "backup":
         edit(chat, mid, "⏳ جاري تجهيز النسخة...", BACK)
         try:
-            with open(DB, "rb") as f:
-                requests.post(API + "sendDocument", data={"chat_id": chat, "caption": "💾 نسخة احتياطية " + datetime.datetime.now(TZ).strftime("%Y-%m-%d %H:%M")},
-                              files={"document": ("biz-backup.db", f)}, timeout=120)
+            c = db(); o = OWN()
+            data = {
+                "settings": {r["k"]: r["v"] for r in c.execute("SELECT k,v FROM settings WHERE owner=?", (o,))},
+                "items": [dict(r) for r in c.execute("SELECT kind,k,v FROM items WHERE owner=?", (o,))],
+                "customers": [dict(r) for r in c.execute("SELECT id,name,username,joined,blocked FROM users WHERE owner=?", (o,))],
+            }
+            c.close()
+            requests.post(API + "sendDocument", data={"chat_id": chat, "caption": "💾 نسخة احتياطية " + datetime.datetime.now(TZ).strftime("%Y-%m-%d %H:%M")},
+                          files={"document": ("backup.json", json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8"))}, timeout=120)
         except Exception as e:
             send(chat, "فشل النسخ: " + str(e))
         return
     if key == "sched":
-        c = db(); rows = c.execute("SELECT id,at,text FROM sched WHERE done=0 ORDER BY at").fetchall(); c.close()
+        c = db(); rows = c.execute("SELECT id,at,text FROM sched WHERE owner=? AND done=0 ORDER BY at", (OWN(),)).fetchall(); c.close()
         t = "⏰ الرسائل المجدولة (بتوقيت القاهرة)\n\n" + "\n".join(
             f"• {datetime.datetime.fromtimestamp(r['at'], TZ).strftime('%Y-%m-%d %H:%M')}: {r['text'][:30]}" for r in rows) if rows else "⏰ الرسائل المجدولة\n\nلا يوجد."
         kb = [[btn("➕ جدولة رسالة", "set:sched", "success")]]
@@ -366,30 +451,39 @@ def show(chat, mid, key):
         return edit(chat, mid, t, kb + BACK)
     if key == "acct":
         me = api("getMe").get("result", {})
-        c = db(); n = c.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]; b = c.execute("SELECT COUNT(*) n FROM users WHERE blocked=1").fetchone()["n"]
-        d = c.execute("SELECT COUNT(*) n FROM users WHERE joined>?", (int(time.time()) - 86400,)).fetchone()["n"]; c.close()
-        t = (f"⚙️ إعدادات الحساب\nالبوت: @{me.get('username','')}\nالأدمن: {ADMIN_ID}\n"
-             f"ربط البزنس: {'متصل' if get('bc_id') and flag('bc_on','1') else 'غير متصل'}\n"
+        c = db(); n = c.execute("SELECT COUNT(*) n FROM users WHERE owner=?", (OWN(),)).fetchone()["n"]; b = c.execute("SELECT COUNT(*) n FROM users WHERE owner=? AND blocked=1", (OWN(),)).fetchone()["n"]
+        d = c.execute("SELECT COUNT(*) n FROM users WHERE owner=? AND joined>?", (OWN(), int(time.time()) - 86400)).fetchone()["n"]; c.close()
+        t = (f"⚙️ إعدادات الحساب\nالبوت: @{me.get('username','')}\nالـ ID بتاعك: {OWN()}\n"
+             f"ربط البزنس: {'متصل' if owner_bc() else 'غير متصل'}\n"
              f"العملاء: {n}\nجدد آخر 24 ساعة: {d}\nحاجبين البوت: {b}\nالبوت: {'مفعّل' if flag('enabled','1') else 'معطّل'}")
         return edit(chat, mid, t, BACK)
     if key == "admin":
-        on = flag("enabled", "1")
-        t = (f"👑 لوحة الأدمن\nالأدمن: {ADMIN_ID}\nالبوت: {'مفعّل' if on else 'معطّل'}\n"
-             f"رصد الحذف والتعديل: {'شغال' if flag('watch') else 'واقف'}\n"
-             f"الاشتراك الإجباري: {get('forced_ch') or 'غير مفعّل'}\n"
-             f"النشر التلقائي: {'شغال' if flag('auto_on') else 'واقف'}\n"
-             f"العملاء: {len(customers())} | محظورين: {len(items('userban'))} | مكتومين: {len(items('muted'))}")
-        kb = [[btn("⛔ حظر / فك حظر", "m:bans", "danger"), btn("🔇 كتم / فك كتم", "m:muted", "primary")],
-              [btn("🟢 تشغيل البوت" if not on else "⛔ إيقاف البوت", "adm_toggle", "success" if not on else "danger")],
-              [btn("📊 الإحصائيات", "m:acct", "primary"), btn("🔄 تحديث", "m:admin", "success")]]
+        if OWN() != ADMIN_ID:
+            return edit(chat, mid, "⛔ مش مسموحلك.", BACK)
+        c = db()
+        no = c.execute("SELECT COUNT(*) n FROM owners").fetchone()["n"]
+        nc = c.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]
+        nb = c.execute("SELECT COUNT(*) n FROM conns WHERE enabled=1").fetchone()["n"]
+        ng = c.execute("SELECT COUNT(*) n FROM items WHERE owner=0 AND kind='gban'").fetchone()["n"]
+        nm = c.execute("SELECT COUNT(*) n FROM items WHERE owner=0 AND kind='gmute'").fetchone()["n"]
+        c.close()
+        op = gget("open", "1") == "1"; mt = gget("maint") == "1"
+        t = (f"👑 لوحة الأدمن (ليك إنت بس)\nالبوت: {'مفتوح 🟢' if op else 'مقفول 🔒'}\nالصيانة: {'شغالة 🛠' if mt else 'مقفولة'}\n"
+             f"مستخدمين البوت: {no}\nإجمالي العملاء: {nc}\nحسابات بزنس متصلة: {nb}\n"
+             f"محظورين: {ng} | مكتومين: {nm}")
+        kb = [[btn("🔒 قفل البوت" if op else "🟢 فتح البوت", "g:open", "danger" if op else "success")],
+              [btn("🛠 إيقاف الصيانة" if mt else "🛠 تشغيل الصيانة", "g:maint", "danger" if not mt else "success"),
+               btn("✏️ رسالة الصيانة", "set:maint", "primary")],
+              [btn("⛔ حظر / فك حظر", "m:gbans", "danger"), btn("🔇 كتم / فك كتم", "m:gmutes", "primary")],
+              [btn("🔄 تحديث", "m:admin", "success")]]
         return edit(chat, mid, t, kb + BACK)
     if key == "sub":
-        return edit(chat, mid, "💎 الاشتراك\nدي نسخة خاصة بيك، مفيش اشتراك ولا مدة تجربة.", BACK)
+        return edit(chat, mid, "💎 الاشتراك\nالبوت مجاني ومفيش اشتراك.", BACK)
     if key == "games":
         kb = [[btn(e, "dice:" + e) for e in ("🎲", "🎯", "🏀")], [btn(e, "dice:" + e) for e in ("⚽", "🎳", "🎰")]]
         return edit(chat, mid, "🎮 الألعاب\nاختار لعبة وهتتبعتلك هنا. العملاء يقدروا يكتبوا /game:", kb + BACK)
     if key == "bio":
-        return edit(chat, mid, "📝 النبذة الحالية للبوت: " + (get("bio") or "غير محددة") + "\nاضغط لتغييرها (حتى 120 حرف):",
+        return edit(chat, mid, "📝 النبذة الحالية: " + (get("bio") or "غير محددة") + "\nاضغط لتغييرها (حتى 300 حرف):",
                     [[btn("✏️ تغيير النبذة", "set:bio", "primary")]] + BACK)
     if key == "wipe":
         kb = [[btn("⚠️ أيوه امسح", "wipe_go", "danger"), btn("إلغاء", "home", "primary")]]
@@ -398,7 +492,7 @@ def show(chat, mid, key):
         on = flag("auto_on")
         t = (f"🔁 النشر التلقائي\nالحالة: {'شغال' if on else 'واقف'}\nالوجهة: {get('auto_chat') or 'غير محددة'}\n"
              f"كل: {get('auto_min') or '-'} دقيقة\nالنص: {get('auto_text')[:80] or '-'}\n\n"
-             "للجروب/القناة بتاعتك بس، والبوت لازم يكون أدمن. أقل فاصل 30 دقيقة.")
+             "للجروب/القناة اللي إنت أدمن فيها بس، والبوت لازم يكون أدمن. أقل فاصل 60 دقيقة.")
         kb = [[btn("⚙️ ضبط الوجهة والنص والفاصل", "set:auto", "primary")],
               [btn("⏸ إيقاف" if on else "▶️ تشغيل", "autotoggle", "danger" if on else "success")]]
         return edit(chat, mid, t, kb + BACK)
@@ -422,9 +516,9 @@ PROMPTS = {
     "forced": "ابعت يوزر القناة (مثال @mychannel) أو رقمها:",
     "welcome": "ابعت رسالة الترحيب الجديدة (تقدر تكتب {name} لاسم العميل):",
     "bc": "ابعت نص الإذاعة دلوقتي:",
-    "bio": "ابعت النبذة الجديدة (حتى 120 حرف):",
+    "bio": "ابعت النبذة الجديدة (حتى 300 حرف):",
     "sched": "ابعت السطر الأول بالتاريخ والوقت بتوقيت القاهرة بالشكل ده: 2026-12-01 18:30\nوتحته في سطر جديد نص الرسالة:",
-    "auto": "ابعت 3 سطور:\n1) يوزر/ID الجروب أو القناة بتاعتك\n2) الفاصل بالدقايق (30 أو أكتر)\n3) نص الإعلان (ممكن يكمل على أكتر من سطر)",
+    "auto": "ابعت 3 سطور:\n1) يوزر/ID الجروب أو القناة بتاعتك\n2) الفاصل بالدقايق (60 أو أكتر)\n3) نص الإعلان (ممكن يكمل على أكتر من سطر)",
 }
 
 
@@ -433,9 +527,27 @@ def handle_callback(cb):
     chat = cb["message"]["chat"]["id"]
     mid = cb["message"]["message_id"]
     api("answerCallbackQuery", callback_query_id=cb["id"])
-    if uid != ADMIN_ID:
+    if chat != uid:
         return
+    if g_blocked(uid):
+        cm = closed_msg(uid)
+        if cm and not (g_banned(uid) or g_muted(uid)):
+            send(uid, cm)
+        return
+    CTX.owner = uid
+    c = db(); c.execute("INSERT OR IGNORE INTO owners VALUES(?,?,?)", (uid, cb["from"].get("first_name", ""), int(time.time()))); c.commit(); c.close()
     d = cb["data"]
+    if any(x in d for x in ("gbans", "gmutes", "g:open", "g:maint", "set:maint", "m:admin")):
+        if uid != ADMIN_ID:
+            return
+        if "gbans" in d or "gmutes" in d:
+            CTX.owner = 0
+        if d == "g:open":
+            gput("open", "0" if gget("open", "1") == "1" else "1"); return show(chat, mid, "admin")
+        if d == "g:maint":
+            gput("maint", "0" if gget("maint") == "1" else "1"); return show(chat, mid, "admin")
+        if d == "set:maint":
+            set_state(uid, "set:maint"); return edit(chat, mid, "ابعت رسالة الصيانة اللي هتظهر للمستخدمين:", BACK)
     if d == "home":
         set_state(uid, None); return home(chat, mid)
     if d.startswith("m:"):
@@ -445,7 +557,7 @@ def handle_callback(cb):
         return edit(chat, mid, KINDS[key][2] + ":", BACK)
     if d.startswith("del:"):
         _, key, i = d.split(":")
-        c = db(); c.execute("DELETE FROM items WHERE id=?", (int(i),)); c.commit(); c.close()
+        c = db(); c.execute("DELETE FROM items WHERE id=? AND owner=?", (int(i), OWN())); c.commit(); c.close()
         return show_list(chat, mid, key)
     if d.startswith("set:"):
         k = d[4:]; set_state(uid, "set:" + k); return edit(chat, mid, PROMPTS[k], BACK)
@@ -454,7 +566,7 @@ def handle_callback(cb):
     if d.startswith("mt:"):
         k = d[3:]; put(k, "0" if flag(k) else "1"); return edit(chat, mid, "🎞 إدارة الميديا", media_kb())
     if d.startswith("delsch:"):
-        c = db(); c.execute("DELETE FROM sched WHERE id=?", (int(d[7:]),)); c.commit(); c.close()
+        c = db(); c.execute("DELETE FROM sched WHERE id=? AND owner=?", (int(d[7:]), OWN())); c.commit(); c.close()
         return show(chat, mid, "sched")
     if d.startswith("dice:"):
         return api("sendDice", chat_id=chat, emoji=d[5:])
@@ -485,13 +597,13 @@ def handle_callback(cb):
         if st.startswith("bcgo:"):
             set_state(uid, None)
             edit(chat, mid, "⏳ جاري الإرسال...")
-            threading.Thread(target=do_broadcast, args=(st[5:],), daemon=True).start()
+            threading.Thread(target=do_broadcast, args=(uid, st[5:]), daemon=True).start()
 
 
 def wipe_customers():
     c = db()
-    rows = c.execute("SELECT bc,chat,mid FROM bmsgs WHERE uid<>? ORDER BY bc,chat", (0,)).fetchall()
-    conn = get("bc_user")
+    o = OWN()
+    rows = c.execute("SELECT b.bc,b.chat,b.mid FROM bmsgs b JOIN conns k ON k.bc=b.bc WHERE k.owner=? AND b.uid<>0 AND b.uid<>?", (o, o)).fetchall()
     n = 0
     groups = {}
     for r in rows:
@@ -501,8 +613,20 @@ def wipe_customers():
             r = api("deleteBusinessMessages", business_connection_id=bc, message_ids=ids[i:i + 100])
             if r.get("ok"):
                 n += len(ids[i:i + 100])
-    c.execute("DELETE FROM bmsgs WHERE uid<>?", (0,)); c.commit(); c.close()
+    for bc in groups:
+        c.execute("DELETE FROM bmsgs WHERE bc=? AND uid<>0 AND uid<>?", (bc, o))
+    c.commit(); c.close()
     return n
+
+
+def owner_admin_of(ch, owner):
+    """True if `owner` is creator/admin of chat `ch` and the bot is admin there too."""
+    r = api("getChatMember", chat_id=ch, user_id=owner)
+    if not (r.get("ok") and r["result"]["status"] in ("creator", "administrator")):
+        return False
+    me = api("getMe").get("result", {})
+    b = api("getChatMember", chat_id=ch, user_id=me.get("id", 0))
+    return bool(b.get("ok") and b["result"]["status"] in ("administrator", "creator"))
 
 
 def handle_admin_text(m):
@@ -511,6 +635,13 @@ def handle_admin_text(m):
     st = get_state(uid)
     if not st:
         return False
+    if st in ("add:gbans", "add:gmutes", "set:maint"):
+        if uid != ADMIN_ID:
+            set_state(uid, None); return True
+        CTX.owner = 0
+        if st == "set:maint":
+            gput("maint_msg", text[:300]); set_state(uid, None); CTX.owner = uid
+            send(uid, "✅ اتحفظت رسالة الصيانة."); home(uid); return True
     if st == "calc":
         r = calc(text); send(uid, ("🧮 " + r) if r else "عملية غير صحيحة، جرب تاني."); return True
     if st.startswith("add:"):
@@ -521,14 +652,14 @@ def handle_admin_text(m):
         for w in text.splitlines():
             w = w.strip()
             if w:
-                c.execute("INSERT OR IGNORE INTO items(kind,k,v) VALUES(?,?,?)", (kind, w.lower() if kind == "banned" else w, ""))
+                c.execute("INSERT OR IGNORE INTO items(owner,kind,k,v) VALUES(?,?,?,?)", (OWN(), kind, w.lower() if kind == "banned" else w, ""))
         c.commit(); c.close(); set_state(uid, None); send(uid, "✅ اتضافت."); home(uid); return True
     if st.startswith("addv:"):
         _, key, k = st.split(":", 2)
         kind = KINDS[key][0]
         if kind == "cmd":
             k = k.lstrip("/").lower()
-        c = db(); c.execute("REPLACE INTO items(kind,k,v) VALUES(?,?,?)", (kind, k, text)); c.commit(); c.close()
+        c = db(); c.execute("REPLACE INTO items(owner,kind,k,v) VALUES(?,?,?,?)", (OWN(), kind, k, text)); c.commit(); c.close()
         set_state(uid, None); send(uid, "✅ اتحفظ."); home(uid); return True
     if st.startswith("set:"):
         k = st[4:]
@@ -536,14 +667,13 @@ def handle_admin_text(m):
             put("welcome", text); send(uid, "✅ اتحفظت رسالة الترحيب.")
         elif k == "forced":
             ch = text.strip()
-            r = api("getChat", chat_id=ch)
-            if r.get("ok"):
+            if owner_admin_of(ch, uid):
                 put("forced_ch", ch); send(uid, "✅ اتفعل الاشتراك الإجباري على " + ch)
             else:
-                send(uid, "مقدرتش أوصل للقناة دي. تأكد إن البوت أدمن فيها واليوزر صح."); return True
+                send(uid, "لازم تكون أدمن في القناة والبوت كمان أدمن فيها، واليوزر صح."); return True
         elif k == "bio":
-            put("bio", text[:120]); api("setMyShortDescription", short_description=text[:120]); api("setMyDescription", description=text[:512])
-            send(uid, "✅ اتغيرت النبذة.")
+            put("bio", text[:300])
+            send(uid, "✅ اتغيرت النبذة. بتظهر للعملاء تحت رسالة الترحيب.")
         elif k == "bc":
             set_state(uid, "bcgo:" + text)
             send(uid, "دي معاينة الإذاعة:\n\n" + text, [[btn("✅ ابعت للكل", "bc_go", "success")], [btn("❌ إلغاء", "home", "danger")]])
@@ -552,16 +682,16 @@ def handle_admin_text(m):
             try:
                 first, body = text.split("\n", 1)
                 dt = datetime.datetime.strptime(first.strip(), "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
-                c = db(); c.execute("INSERT INTO sched(at,text) VALUES(?,?)", (int(dt.timestamp()), body.strip())); c.commit(); c.close()
+                c = db(); c.execute("INSERT INTO sched(owner,at,text) VALUES(?,?,?)", (OWN(), int(dt.timestamp()), body.strip())); c.commit(); c.close()
                 send(uid, "✅ اتجدولت.")
             except Exception:
                 send(uid, "الشكل غلط. مثال:\n2026-12-01 18:30\nنص الرسالة"); return True
         elif k == "auto":
             try:
                 a = text.split("\n", 2)
-                mins = max(30, int(a[1].strip()))
-                if not api("getChat", chat_id=a[0].strip()).get("ok"):
-                    send(uid, "مقدرتش أوصل للجروب/القناة. اتأكد إن البوت أدمن فيها."); return True
+                mins = max(60, int(a[1].strip()))
+                if not owner_admin_of(a[0].strip(), uid):
+                    send(uid, "لازم تكون أدمن في الجروب/القناة والبوت كمان أدمن فيها."); return True
                 put("auto_chat", a[0].strip()); put("auto_min", mins); put("auto_text", a[2]); put("auto_last", int(time.time()))
                 send(uid, f"✅ اتضبط. كل {mins} دقيقة. فعّله من الزر.")
             except Exception:
@@ -571,13 +701,13 @@ def handle_admin_text(m):
 
 
 # ---------------- customer side ----------------
-def register(u):
+def register(owner, u):
     c = db()
-    new = c.execute("SELECT 1 FROM users WHERE id=?", (u["id"],)).fetchone() is None
+    new = c.execute("SELECT 1 FROM users WHERE owner=? AND id=?", (owner, u["id"])).fetchone() is None
     if new:
-        c.execute("INSERT INTO users VALUES(?,?,?,?,0)", (u["id"], u.get("first_name", ""), u.get("username", ""), int(time.time())))
+        c.execute("INSERT INTO users VALUES(?,?,?,?,?,0)", (owner, u["id"], u.get("first_name", ""), u.get("username", ""), int(time.time())))
     else:
-        c.execute("UPDATE users SET blocked=0 WHERE id=?", (u["id"],))
+        c.execute("UPDATE users SET blocked=0 WHERE owner=? AND id=?", (owner, u["id"]))
     c.commit(); c.close()
     return new
 
@@ -590,34 +720,25 @@ def is_banned(uid):
     return any(r["k"] == str(uid) for r in items("userban"))
 
 
-def handle_message(m):
-    chat = m["chat"]
-    u = m.get("from", {})
-    uid = u.get("id", 0)
+def welcome_text(u):
+    t = get("welcome", DEFAULT_WELCOME).replace("{name}", u.get("first_name", ""))
+    bio = get("bio")
+    return t + ("\n\n" + bio if bio else "")
+
+
+def owner_exists(o):
+    c = db(); r = c.execute("SELECT 1 FROM owners WHERE id=?", (o,)).fetchone(); c.close()
+    return r is not None
+
+
+def customer_flow(owner, m, start=False):
+    CTX.owner = owner
+    u = m["from"]; uid = u["id"]
+    if g_banned(uid) or g_muted(uid) or g_blocked(owner):
+        return
     text = m.get("text") or m.get("caption") or ""
-    if chat["type"] in ("group", "supergroup"):
-        if uid != ADMIN_ID and is_banned(uid):
-            api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
-            api("banChatMember", chat_id=chat["id"], user_id=uid)
-            return
-        if uid != ADMIN_ID and flag("enabled", "1") and (is_muted(uid) or violates(m, text)):
-            api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
-            if not is_muted(uid):
-                send(chat["id"], f"⚠️ {u.get('first_name','')} الرسالة اتحذفت لأنها مخالفة.")
-        return
-    if chat["type"] != "private":
-        return
-    print("[msg] private from", uid, u.get("username", ""), "admin" if uid == ADMIN_ID else "customer", flush=True)
-    if text.startswith("/id"):
-        send(uid, f"رقم الـ ID بتاعك: {uid}")
-        return
-    if uid == ADMIN_ID:
-        if text.startswith("/start") or text.startswith("/admin"):
-            set_state(uid, None); return home(uid)
-        if handle_admin_text(m):
-            return
-    new = register(u)
-    if not flag("enabled", "1") and uid != ADMIN_ID:
+    register(owner, u)
+    if not flag("enabled", "1"):
         return
     if is_muted(uid) or is_banned(uid):
         return
@@ -625,27 +746,105 @@ def handle_message(m):
         ch = get("forced_ch")
         link = "https://t.me/" + ch.lstrip("@") if ch.startswith("@") else None
         kb = [[{"text": "📢 اشترك في القناة", "url": link}]] if link else None
-        send(uid, "لازم تشترك في القناة الأول عشان تكمل، وبعدين ابعت /start.", kb)
+        send(uid, "لازم تشترك في القناة الأول عشان تكمل، وبعدين ابعت /start تاني.", kb)
         return
-    if text.startswith("/start"):
-        return send(uid, get("welcome", DEFAULT_WELCOME).replace("{name}", u.get("first_name", "")))
+    if start:
+        return send(uid, welcome_text(u))
     if text.startswith("/game"):
         return api("sendDice", chat_id=uid, emoji="🎲")
     customer_cmds(uid, text)
 
 
+def handle_message(m):
+    chat = m["chat"]
+    u = m.get("from", {})
+    uid = u.get("id", 0)
+    text = m.get("text") or m.get("caption") or ""
+    if chat["type"] in ("group", "supergroup"):
+        if text.startswith("/link"):
+            if owner_admin_of(chat["id"], uid) and owner_exists(uid):
+                c = db(); c.execute("REPLACE INTO groups VALUES(?,?)", (chat["id"], uid)); c.commit(); c.close()
+                send(chat["id"], "✅ تم ربط الجروب بحسابك. الكلمات الممنوعة وإدارة الميديا والحظر والكتم هتشتغل هنا.")
+            else:
+                send(chat["id"], "لازم تكون أدمن في الجروب والبوت أدمن فيه، وتكون فتحت البوت وبعتله /start في الخاص.")
+            return
+        c = db(); g = c.execute("SELECT owner FROM groups WHERE chat=?", (chat["id"],)).fetchone(); c.close()
+        if not g:
+            return
+        owner = g["owner"]; CTX.owner = owner
+        if uid == owner:
+            return
+        if g_banned(uid):
+            api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
+            api("banChatMember", chat_id=chat["id"], user_id=uid)
+            return
+        if g_muted(uid):
+            return
+        if is_banned(uid):
+            api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
+            api("banChatMember", chat_id=chat["id"], user_id=uid)
+            return
+        if flag("enabled", "1") and (is_muted(uid) or violates(m, text)):
+            api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
+            if not is_muted(uid):
+                send(chat["id"], f"⚠️ {u.get('first_name','')} الرسالة اتحذفت لأنها مخالفة.")
+        return
+    if chat["type"] != "private" or not uid:
+        return
+    print("[msg] private from", uid, flush=True)
+    if g_banned(uid) or g_muted(uid):
+        return
+    if text.startswith("/id"):
+        return send(uid, f"رقم الـ ID بتاعك: {uid}")
+    parts = text.split()
+    cmd = parts[0].split("@")[0] if parts else ""
+    if cmd == "/start" and len(parts) > 1 and parts[1].isdigit() and int(parts[1]) != uid and owner_exists(int(parts[1])):
+        set_ctx(uid, int(parts[1]))
+        return customer_flow(int(parts[1]), m, start=True)
+    if cmd in ("/start", "/admin", "/panel"):
+        cm = closed_msg(uid)
+        if cm:
+            return send(uid, cm)
+        CTX.owner = uid
+        c = db(); c.execute("INSERT OR IGNORE INTO owners VALUES(?,?,?)", (uid, u.get("first_name", ""), int(time.time()))); c.commit(); c.close()
+        set_ctx(uid, None); set_state(uid, None)
+        return home(uid)
+    if get_state(uid) and not closed_msg(uid):
+        CTX.owner = uid
+        if handle_admin_text(m):
+            return
+    o = get_ctx(uid)
+    if o:
+        return customer_flow(o, m)
+    send(uid, "اضغط /start عشان تفتح لوحة التحكم.")
+
+
 def handle_business_connection(bcn):
-    put("bc_id", bcn["id"]); put("bc_user", bcn["user"]["id"]); put("bc_on", "1" if bcn.get("is_enabled", True) else "0")
-    send(ADMIN_ID, "🔔 تم ربط البوت بحساب البزنس." if bcn.get("is_enabled", True) else "🔕 تم فصل البوت من حساب البزنس.")
+    owner = bcn["user"]["id"]
+    CTX.owner = owner
+    en = 1 if bcn.get("is_enabled", True) else 0
+    c = db()
+    c.execute("INSERT OR IGNORE INTO owners VALUES(?,?,?)", (owner, bcn["user"].get("first_name", ""), int(time.time())))
+    c.execute("REPLACE INTO conns VALUES(?,?,?)", (bcn["id"], owner, en))
+    c.commit(); c.close()
+    send(owner, "🔔 تم ربط البوت بحساب البزنس." if en else "🔕 تم فصل البوت من حساب البزنس.")
+
+
+def conn_owner(bc):
+    c = db(); r = c.execute("SELECT owner,enabled FROM conns WHERE bc=?", (bc,)).fetchone(); c.close()
+    return (r["owner"], r["enabled"]) if r else (None, 0)
 
 
 def handle_business_message(m, edited=False):
     bc = m["business_connection_id"]
+    owner, en = conn_owner(bc)
+    if not owner or not en or g_blocked(owner):
+        return
+    CTX.owner = owner
     chat = m["chat"]["id"]
     u = m.get("from", {})
     uid = u.get("id", 0)
     text = m.get("text") or m.get("caption") or ""
-    owner = int(get("bc_user", "0") or 0)
     c = db()
     if uid == owner:
         c.execute("REPLACE INTO bmsgs VALUES(?,?,?,?,?,?)", (bc, chat, m["message_id"], 0, text, int(time.time())))
@@ -655,31 +854,38 @@ def handle_business_message(m, edited=False):
         c.execute("REPLACE INTO bmsgs VALUES(?,?,?,?,?,?)", (bc, chat, m["message_id"], uid, text, int(time.time())))
         c.commit(); c.close()
         if flag("watch"):
-            send(ADMIN_ID, f"✏️ {u.get('first_name','')} ({uid}) عدّل رسالة\nقبل: {old['text'] if old else '(غير مسجلة)'}\nبعد: {text}")
+            send(owner, f"✏️ {u.get('first_name','')} ({uid}) عدّل رسالة\nقبل: {old['text'] if old else '(غير مسجلة)'}\nبعد: {text}")
         return
     c.execute("REPLACE INTO bmsgs VALUES(?,?,?,?,?,?)", (bc, chat, m["message_id"], uid, text, int(time.time())))
     c.commit(); c.close()
-    if not flag("enabled", "1"):
+    if not flag("enabled", "1") or g_muted(uid):
         return
-    new = register(u)
+    if g_banned(uid):
+        api("deleteBusinessMessages", business_connection_id=bc, message_ids=[m["message_id"]])
+        return
+    new = register(owner, u)
     if is_muted(uid) or is_banned(uid) or violates(m, text):
         api("deleteBusinessMessages", business_connection_id=bc, message_ids=[m["message_id"]])
         return
-    if new and get("welcome", DEFAULT_WELCOME):
-        send(chat, get("welcome", DEFAULT_WELCOME).replace("{name}", u.get("first_name", "")), bc=bc)
+    if new:
+        send(chat, welcome_text(u), bc=bc)
         return
     customer_cmds(uid, text, bc=bc, chat=chat)
 
 
 def handle_deleted_business(d):
+    bc = d["business_connection_id"]; chat = d["chat"]["id"]
+    owner, en = conn_owner(bc)
+    if not owner or not en:
+        return
+    CTX.owner = owner
     if not flag("watch"):
         return
-    bc = d["business_connection_id"]; chat = d["chat"]["id"]
     c = db()
     for mid in d.get("message_ids", []):
         r = c.execute("SELECT uid,text FROM bmsgs WHERE bc=? AND chat=? AND mid=?", (bc, chat, mid)).fetchone()
         if r and r["uid"]:
-            send(ADMIN_ID, f"🗑 عميل ({r['uid']}) حذف رسالة:\n{r['text'] or '(ميديا بدون نص)'}")
+            send(owner, f"🗑 عميل ({r['uid']}) حذف رسالة:\n{r['text'] or '(ميديا بدون نص)'}")
     c.close()
 
 
@@ -689,25 +895,31 @@ def jobs():
         try:
             now = int(time.time())
             c = db()
-            for r in c.execute("SELECT id,text FROM sched WHERE done=0 AND at<=?", (now,)).fetchall():
+            for r in c.execute("SELECT id,owner,text FROM sched WHERE done=0 AND at<=?", (now,)).fetchall():
                 c.execute("UPDATE sched SET done=1 WHERE id=?", (r["id"],))
                 c.commit()
-                threading.Thread(target=do_broadcast, args=(r["text"],), daemon=True).start()
-            c.execute("DELETE FROM bmsgs WHERE ts<?", (now - 3 * 86400,)); c.commit(); c.close()
-            if flag("auto_on") and get("auto_chat") and get("auto_text"):
-                last = int(get("auto_last", "0") or 0)
-                if now - last >= int(get("auto_min", "60")) * 60:
-                    put("auto_last", now)
-                    api("sendMessage", chat_id=get("auto_chat"), text=get("auto_text"))
+                threading.Thread(target=do_broadcast, args=(r["owner"], r["text"]), daemon=True).start()
+            c.execute("DELETE FROM bmsgs WHERE ts<?", (now - 3 * 86400,)); c.commit()
+            owners = [x["owner"] for x in c.execute("SELECT owner FROM settings WHERE k='auto_on' AND v='1'").fetchall()]
+            c.close()
+            for o in owners:
+                CTX.owner = o
+                if get("auto_chat") and get("auto_text"):
+                    last = int(get("auto_last", "0") or 0)
+                    if now - last >= max(60, int(get("auto_min", "60"))) * 60:
+                        put("auto_last", now)
+                        api("sendMessage", chat_id=get("auto_chat"), text=get("auto_text"))
         except Exception as e:
-            print("jobs error", e)
+            print("jobs error", e, flush=True)
         time.sleep(30)
 
 
 def main():
+    global BOT_USERNAME
     init()
     api("deleteWebhook")
-    api("setMyCommands", commands=[{"command": "start", "description": "ابدأ"}])
+    BOT_USERNAME = api("getMe").get("result", {}).get("username", "")
+    api("setMyCommands", commands=[{"command": "start", "description": "ابدأ"}, {"command": "id", "description": "رقم الـ ID"}])
     threading.Thread(target=jobs, daemon=True).start()
     offset = 0
     allowed = ["message", "callback_query", "business_connection", "business_message",
@@ -730,7 +942,7 @@ def main():
                 elif "deleted_business_messages" in up:
                     handle_deleted_business(up["deleted_business_messages"])
             except Exception as e:
-                print("handler error", repr(e))
+                print("handler error", repr(e), flush=True)
         if not r.get("ok"):
             time.sleep(3)
 
