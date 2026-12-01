@@ -1,4 +1,4 @@
-import os, json, time, ast, operator, sqlite3, threading, datetime, requests
+import os, json, time, ast, operator, sqlite3, threading, datetime, base64, requests
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "8455955053"))
@@ -96,6 +96,16 @@ def api(method, **p):
         return requests.post(API + method, json=p, timeout=60).json()
     except Exception as e:
         print("api error", method, e)
+        return {}
+
+
+def api_upload(method, file_bytes, filename, **fields):
+    """Send a file to Telegram as multipart (used once, then we keep the returned file_id)."""
+    try:
+        return requests.post(API + method, data={k: str(v) for k, v in fields.items()},
+                             files={"photo": (filename, file_bytes, "image/png")}, timeout=120).json()
+    except Exception as e:
+        print("upload error", method, e)
         return {}
 
 
@@ -1129,7 +1139,7 @@ def link_view():
          "1 اضغط على زر 'اذهب للاعدادات' بالأسفل.\n"
          "2 توجه إلى خيار 'المحادثة الآلية'.\n"
          "3 الصق يوزر البوت في حقل الإضافة.</pre>")
-    ph = get("link_photo")
+    ph = link_has_photo()
     kb = [[{"text": "اذهب للاعدادات ↗", "url": "tg://settings"}],
           [btn("🖼 تغيير الصورة" if ph else "🖼 إضافة صورة", "lphoto", "primary")]]
     if ph:
@@ -1138,14 +1148,48 @@ def link_view():
     return t, kb
 
 
+def link_photo_bytes():
+    """The image shipped with the bot, as bytes: a real png next to the script, or its base64 copy."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in ("usage_photo.png", "usage_photo.b64"):
+        p = os.path.join(here, name)
+        if not os.path.exists(p):
+            continue
+        try:
+            raw = open(p, "rb").read()
+        except Exception:
+            continue
+        if name.endswith(".b64"):
+            try:
+                return base64.b64decode(raw)
+            except Exception:
+                continue
+        if raw:
+            return raw
+    return None
+
+
+def link_has_photo():
+    return not flag("link_photo_off")
+
+
 def send_link_screen(chat):
     """The usage/linking screen, as a photo with the text as its caption when a photo is set."""
     t, kb = link_view()
-    ph = get("link_photo")
-    if ph:
-        p = {"chat_id": chat, "photo": ph, "caption": t, "parse_mode": "HTML",
+    ref = "" if not link_has_photo() else get("link_photo")
+    if ref:
+        p = {"chat_id": chat, "photo": ref, "caption": t, "parse_mode": "HTML",
              "reply_markup": {"inline_keyboard": kb}}
         if api("sendPhoto", **p).get("ok"):
+            return
+    data = link_photo_bytes() if link_has_photo() else None
+    if data:
+        r = api_upload("sendPhoto", data, "usage_photo.png", chat_id=chat, caption=t,
+                       parse_mode="HTML", reply_markup=json.dumps({"inline_keyboard": kb}))
+        if r.get("ok"):
+            ph = (r.get("result") or {}).get("photo") or []
+            if ph:
+                put("link_photo", ph[-1]["file_id"])
             return
     send(chat, t, kb, parse="HTML")
 
@@ -1262,7 +1306,7 @@ def show(chat, mid, key):
     if key == "link":
         if OWN() != ADMIN_ID:
             return edit(chat, mid, "⛔ مش مسموحلك.", BACK)
-        if get("link_photo"):
+        if link_has_photo() and (get("link_photo") or link_photo_bytes()):
             send_link_screen(chat)
             return api("deleteMessage", chat_id=chat, message_id=mid)
         t, kb = link_view()
@@ -1514,7 +1558,10 @@ def handle_callback(cb):
         return edit(chat, mid, "ابعت الصورة اللي تتبعت مع كلام الاستخدام والربط (صورة عادية، مش ملف).", BACK)
     if d == "lphoto_del":
         put("link_photo", "")
-        return edit(chat, mid, "✅ تم حذف الصورة.", BACK)
+        put("link_photo_off", "1")
+        send(chat, "✅ تم حذف الصورة.")
+        send_link_screen(chat)
+        return api("deleteMessage", chat_id=chat, message_id=mid)
     if d.startswith("rbtn:") or d.startswith("rstk:"):
         kw = d.split(":", 1)[1]
         if d.startswith("rbtn:"):
@@ -1761,6 +1808,7 @@ def handle_admin_text(m):
             send(uid, "ابعت الصورة نفسها (مش ملف ولا ملصق).")
             return True
         put("link_photo", ph[-1]["file_id"])
+        put("link_photo_off", "0")
         set_state(uid, None)
         send(uid, "✅ تم الحفظ.\nالصورة هتتبعت مع كلام الاستخدام والربط.")
         send_link_screen(uid)
