@@ -12,6 +12,8 @@ try:
 except Exception:
     TZ = datetime.timezone(datetime.timedelta(hours=2))
 ICON = " 📢"
+BOT_DESC = ("🔥 بوت أعمال لإدارة عملائك بسهولة — رسالة ترحيب، ردود تلقائية، كلمات ممنوعة، "
+            "وإذاعة لكل عملائك.")
 
 
 def db():
@@ -2181,6 +2183,11 @@ def main():
                  "\n\nاتأكد إن البوت أدمن في القناة. لحد ما يتصلح، المستخدمين هيتقفل عليهم.")
     api("deleteWebhook")
     BOT_USERNAME = api("getMe").get("result", {}).get("username", "")
+    try:
+        api("setMyDescription", description=BOT_DESC)
+        api("setMyShortDescription", short_description=BOT_DESC)
+    except Exception as e:
+        print("description error", repr(e), flush=True)
     api("setMyCommands", commands=[{"command": "start", "description": "ابدأ"}])
     api("setMyCommands", commands=[{"command": "start", "description": "ابدأ"}, {"command": "id", "description": "رقم الـ ID"}],
         scope={"type": "chat", "chat_id": ADMIN_ID})
