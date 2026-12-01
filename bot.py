@@ -1148,6 +1148,9 @@ def link_view():
     return t, kb
 
 
+LINK_PHOTO_B64_URL = "https://raw.githubusercontent.com/karfmwdy-bot-2026/biz-admin-bot/main/usage_photo.b64"
+
+
 def link_photo_bytes():
     """The image shipped with the bot, as bytes: a real png next to the script, or its base64 copy."""
     here = os.path.dirname(os.path.abspath(__file__))
@@ -1166,6 +1169,12 @@ def link_photo_bytes():
                 continue
         if raw:
             return raw
+    try:
+        r = requests.get(LINK_PHOTO_B64_URL, timeout=20)
+        if r.ok and r.text.strip():
+            return base64.b64decode(r.text)
+    except Exception as e:
+        print("shipped photo fetch error", e)
     return None
 
 
