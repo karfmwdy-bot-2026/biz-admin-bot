@@ -905,6 +905,32 @@ def mute_add(owner, uid):
     c.commit(); c.close()
 
 
+def mute_del(owner, uid):
+    c = db(); c.execute("DELETE FROM items WHERE owner=? AND kind='muted' AND k=?", (owner, str(uid)))
+    c.commit(); c.close()
+
+
+MUTE_WORDS = ("كتم", "اكتم", "كتمه", "اكتمه")
+UNMUTE_WORDS = ("فك الكتم", "الغاء الكتم", "إلغاء الكتم", "فك", "افك")
+WIPE_WORDS = ("مسح الشات", "امسح الشات", "مسح المحادثة", "امسح المحادثة")
+
+
+def chat_wipe(bc, chat_id):
+    """Delete every message the bot recorded in one business chat. Returns (deleted, failed)."""
+    c = db(); rows = c.execute("SELECT mid FROM bmsgs WHERE bc=? AND chat=?", (bc, chat_id)).fetchall(); c.close()
+    ids = [r["mid"] for r in rows if r["mid"]]
+    done = failed = 0
+    for i in range(0, len(ids), 100):
+        chunk = ids[i:i + 100]
+        r = api("deleteBusinessMessages", business_connection_id=bc, message_ids=chunk)
+        if r.get("ok"):
+            done += len(chunk)
+        else:
+            failed += len(chunk)
+    c = db(); c.execute("DELETE FROM bmsgs WHERE bc=? AND chat=?", (bc, chat_id)); c.commit(); c.close()
+    return done, failed
+
+
 def notify_violation(owner, u, uid, reason, text, place):
     """Count the warning and tell the owner in the bot. Returns the warning number."""
     n = bump_warn(owner, uid)
@@ -1761,15 +1787,22 @@ def handle_message(m):
             return
         owner = g["owner"]; CTX.owner = owner
         if uid == owner:
-            if text.strip() in ("كتم", "اكتم", "كتمه", "اكتمه"):
+            _t = text.strip()
+            if _t in MUTE_WORDS or _t in UNMUTE_WORDS:
                 rep_ = m.get("reply_to_message") or {}
                 tgt = (rep_.get("from") or {}).get("id")
                 if not tgt:
-                    send(owner, "للرد على رسالة العضو اكتب «كتم» كرد على رسالته.")
+                    send(owner, "للرد على رسالة العضو اكتب «كتم» أو «فك الكتم» كرد على رسالته.")
                     return
-                mute_add(owner, tgt)
+                _nm = uname_of(owner, tgt, (rep_.get("from") or {}).get("first_name", ""))
+                if _t in UNMUTE_WORDS:
+                    mute_del(owner, tgt)
+                    _msg = "✅ تم فك الكتم عن " + _nm + " (" + str(tgt) + ")"
+                else:
+                    mute_add(owner, tgt)
+                    _msg = "✅ تم كتم " + _nm + " (" + str(tgt) + ")"
                 api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
-                send(owner, "✅ تم كتم " + uname_of(owner, tgt, (rep_.get("from") or {}).get("first_name", "")) + " (" + str(tgt) + ")")
+                send(owner, _msg)
             return
         if g_banned(uid):
             api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
@@ -1784,7 +1817,7 @@ def handle_message(m):
         if flag("enabled", "1") and (is_muted(uid) or violates(m, text)):
             api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
             if not is_muted(uid):
-                send(chat["id"], f"⚠️ {u.get('first_name','')} الرسالة اتحذفت لأنها مخالفة.")
+                send(chat["id"], f"⚠️ {u.get('first_name','')} الرسالة اتحذفت لأنها مخالفة. لو اتكررت هيتكتم.")
                 notify_violation(owner, u, uid, violation(m, text) or "مخالفة", text, "الجروب")
         return
     if chat["type"] != "private" or not uid:
@@ -1871,11 +1904,27 @@ def handle_business_message(m, edited=False):
     if uid == owner:
         c.execute("REPLACE INTO bmsgs VALUES(?,?,?,?,?,?)", (bc, chat, m["message_id"], 0, text, int(time.time())))
         c.commit(); c.close()
-        if text.strip() in ("كتم", "اكتم", "كتمه", "اكتمه"):
+        _t = text.strip()
+        if _t in WIPE_WORDS:
+            print("[biz] wipe command from the owner", flush=True)
+            c = db(); c.execute("REPLACE INTO bmsgs VALUES(?,?,?,?,?,?)", (bc, chat, m["message_id"], 0, _t, int(time.time()))); c.commit(); c.close()
+            _d, _f = chat_wipe(bc, chat)
+            _out = "✅ اتمسح الشات (" + str(_d) + " رسالة)."
+            if _f:
+                _out += "\n⚠️ " + str(_f) + " رسالة تيليجرام رفض يمسحها (بيمنع مسح الأقدم من 48 ساعة)."
+            send(owner, _out)
+            return
+        if _t in MUTE_WORDS or _t in UNMUTE_WORDS:
             print("[biz] mute command from the owner", flush=True)
-            mute_add(owner, chat)
+            _nm = uname_of(owner, chat)
+            if _t in UNMUTE_WORDS:
+                mute_del(owner, chat)
+                _msg = "✅ تم فك الكتم عن " + _nm + " (" + str(chat) + ")"
+            else:
+                mute_add(owner, chat)
+                _msg = "✅ تم كتم " + _nm + " (" + str(chat) + ")"
             api("deleteBusinessMessages", business_connection_id=bc, message_ids=[m["message_id"]])
-            send(owner, "✅ تم كتم " + uname_of(owner, chat) + " (" + str(chat) + ")")
+            send(owner, _msg)
         return
     if edited:
         old = c.execute("SELECT text FROM bmsgs WHERE bc=? AND chat=? AND mid=?", (bc, chat, m["message_id"])).fetchone()
@@ -1901,7 +1950,7 @@ def handle_business_message(m, edited=False):
     if _v:
         api("deleteBusinessMessages", business_connection_id=bc, message_ids=[m["message_id"]])
         _n = notify_violation(owner, u, uid, _v, text, "شات البزنس")
-        send(chat, "⚠️ الرسالة اتحذفت لأن فيها كلمة ممنوعة. التحذير رقم " + str(_n) + ".", bc=bc)
+        send(chat, "⚠️ الرسالة اتحذفت لأن فيها كلمة ممنوعة. التحذير رقم " + str(_n) + ". لو اتكررت هتتكتم.", bc=bc)
         return
     if new:
         send(chat, welcome_text(u), bc=bc)
