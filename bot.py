@@ -78,6 +78,19 @@ def items(kind):
     return r
 
 
+def item_get(kind, k):
+    c = db(); r = c.execute("SELECT v FROM items WHERE owner=? AND kind=? AND k=?", (OWN(), kind, k)).fetchone(); c.close()
+    return r["v"] if r else ""
+
+
+def item_put(kind, k, v):
+    c = db(); c.execute("REPLACE INTO items(owner,kind,k,v) VALUES(?,?,?,?)", (OWN(), kind, k, v)); c.commit(); c.close()
+
+
+def item_del(kind, k):
+    c = db(); c.execute("DELETE FROM items WHERE owner=? AND kind=? AND k=?", (OWN(), kind, k)); c.commit(); c.close()
+
+
 def api(method, **p):
     try:
         return requests.post(API + method, json=p, timeout=60).json()
@@ -709,7 +722,13 @@ def show_list(chat, mid, key):
         if kind in ("muted", "userban", "gmute", "gban"):
             nm = uname_soft(OWN() if kind in ("muted", "userban") else 0, r["k"])
             return r["k"] + ((" — " + nm) if nm else "")
-        return r["k"] + ((" ← " + r["v"][:40]) if has_v else "")
+        marks = ""
+        if kind == "reply":
+            if item_get("rbtn", r["k"]):
+                marks += " 🔘"
+            if item_get("rstk", r["k"]):
+                marks += " 🎨"
+        return r["k"] + ((" ← " + r["v"][:40]) if has_v else "") + marks
     t += "\n".join("• " + _lbl(r) for r in rows) or "لا يوجد بعد."
     kb = [[btn("➕ إضافة", "add:" + key, "success")]]
     if key == "muted":
@@ -853,7 +872,23 @@ def customer_cmds(uid, text, bc=None, chat=None):
         return False
     for r in items("reply"):
         if r["k"].lower() in low:
-            send(to, r["v"], bc=bc); return True
+            kb = None
+            _bt = item_get("rbtn", r["k"])
+            if _bt:
+                _lbl, _, _url = _bt.partition("|")
+                _lbl = _lbl.strip() or "🔗"
+                if _url.strip():
+                    kb = [[{"text": _lbl, "url": _url.strip()}]]
+                else:
+                    kb = [[btn(_lbl, "st", "primary")]]
+            send(to, r["v"], kb, bc)
+            _stk = item_get("rstk", r["k"])
+            if _stk:
+                p = {"chat_id": to, "sticker": _stk}
+                if bc:
+                    p["business_connection_id"] = bc
+                api("sendSticker", **p)
+            return True
     return False
 
 
@@ -1108,8 +1143,14 @@ def show(chat, mid, key):
         t = "⛔ تم تعطيل البوت. العملاء مش هيتردلهم." if on else "🟢 تم تفعيل البوت."
         return edit(chat, mid, t, BACK)
     if key == "welcome":
+        ph = get("welcome_photo")
         t = "رسالة الترحيب الحالية:\n\n" + get("welcome", DEFAULT_WELCOME) + "\n\n(استخدم {name} لاسم العميل)"
-        return edit(chat, mid, t, [[btn("✏️ تعديل", "set:welcome", "primary")]] + BACK)
+        t += "\n\nالصورة: " + ("✅ موجودة وهتتبعت مع الرسالة." if ph else "❌ مفيش صورة.")
+        kb = [[btn("✏️ تعديل الرسالة", "set:welcome", "primary")],
+              [btn("🖼 تغيير الصورة" if ph else "🖼 إضافة صورة", "wphoto", "primary")]]
+        if ph:
+            kb.append([btn("🗑 حذف الصورة", "wphoto_del", "danger")])
+        return edit(chat, mid, t, kb + BACK)
     if key == "calc":
         set_state(OWN(), "calc")
         return edit(chat, mid, "🧮 ابعت العملية الحسابية (مثال: 25*4+10). العملاء يقدروا يستخدموا /calc كمان.", BACK)
@@ -1450,8 +1491,24 @@ def handle_callback(cb):
         return edit(chat, mid, KINDS[key][2] + ":", BACK)
     if d.startswith("del:"):
         _, key, i = d.split(":")
+        c = db(); row = c.execute("SELECT kind,k FROM items WHERE id=? AND owner=?", (int(i), OWN())).fetchone(); c.close()
         c = db(); c.execute("DELETE FROM items WHERE id=? AND owner=?", (int(i), OWN())); c.commit(); c.close()
+        if row and row["kind"] == "reply":
+            item_del("rbtn", row["k"]); item_del("rstk", row["k"])
         return show_list(chat, mid, key)
+    if d == "wphoto":
+        set_state(uid, "set:wphoto")
+        return edit(chat, mid, "ابعت الصورة اللي تتبعت مع رسالة الترحيب (صورة عادية، مش ملف).", BACK)
+    if d == "wphoto_del":
+        put("welcome_photo", "")
+        return edit(chat, mid, "✅ تم حذف الصورة.", BACK)
+    if d.startswith("rbtn:") or d.startswith("rstk:"):
+        kw = d.split(":", 1)[1]
+        if d.startswith("rbtn:"):
+            set_state(uid, "rbtn:" + kw)
+            return edit(chat, mid, "ابعت اسم الزر، ولو عايزه يفتح لينك اكتب:\nالاسم | الرابط\n\nمثال:\nالموقع | https://example.com\n\nولو كتبت الاسم بس، الزر هيفتح قائمة البوت.", BACK)
+        set_state(uid, "rstk:" + kw)
+        return edit(chat, mid, "ابعت الملصق (استيكر) اللي هيتبعت بعد الرد.", BACK)
     if d.startswith("set:"):
         k = d[4:]
         if k not in PROMPTS:
@@ -1678,7 +1735,42 @@ def handle_admin_text(m):
         if kind == "cmd":
             k = k.lstrip("/").lower()
         c = db(); c.execute("REPLACE INTO items(owner,kind,k,v) VALUES(?,?,?,?)", (OWN(), kind, k, text)); c.commit(); c.close()
-        set_state(uid, None); send(uid, "✅ تم الحفظ."); home(uid); return True
+        set_state(uid, None); send(uid, "✅ تم الحفظ.")
+        if kind == "reply":
+            send(uid, "تحب تضيف حاجة مع الرد؟",
+                 [[btn("🔘 زر", "rbtn:" + k, "primary"), btn("🎨 استيكر", "rstk:" + k, "primary")],
+                  [btn("⬅️ رجوع", "home", "primary")]])
+            return True
+        home(uid); return True
+    if st == "set:wphoto":
+        ph = m.get("photo") or []
+        if not ph:
+            send(uid, "ابعت الصورة نفسها (مش ملف ولا ملصق).")
+            return True
+        put("welcome_photo", ph[-1]["file_id"])
+        set_state(uid, None)
+        send(uid, "✅ تم الحفظ.\nالصورة هتتبعت مع رسالة الترحيب.")
+        home(uid); return True
+    if st.startswith("rbtn:"):
+        kw = st.split(":", 1)[1]
+        v = text.strip()
+        if not v:
+            send(uid, "اكتب اسم الزر.")
+            return True
+        item_put("rbtn", kw, v[:200])
+        set_state(uid, None)
+        send(uid, "✅ تم الحفظ.\nالزر هيتبعت مع الرد.")
+        home(uid); return True
+    if st.startswith("rstk:"):
+        kw = st.split(":", 1)[1]
+        sk = m.get("sticker") or {}
+        if not sk.get("file_id"):
+            send(uid, "ابعت ملصق (استيكر) نفسه.")
+            return True
+        item_put("rstk", kw, sk["file_id"])
+        set_state(uid, None)
+        send(uid, "✅ تم الحفظ.\nالملصق هيتبعت بعد الرد.")
+        home(uid); return True
     if st.startswith("set:"):
         k = st[4:]
         if k == "welcome":
@@ -1744,6 +1836,18 @@ def welcome_text(u):
     return t + ("\n\n" + bio if bio else "")
 
 
+def send_welcome(chat, u, bc=None):
+    """The first message a member gets: the welcome text, with the tutorial photo when one is set."""
+    ph = get("welcome_photo")
+    if ph:
+        p = {"chat_id": chat, "photo": ph, "caption": welcome_text(u)}
+        if bc:
+            p["business_connection_id"] = bc
+        if api("sendPhoto", **p).get("ok"):
+            return
+    send(chat, welcome_text(u), bc=bc)
+
+
 def owner_exists(o):
     c = db(); r = c.execute("SELECT 1 FROM owners WHERE id=?", (o,)).fetchone(); c.close()
     return r is not None
@@ -1763,7 +1867,7 @@ def customer_flow(owner, m, start=False):
     if forced_prompt(uid):
         return
     if start:
-        send(uid, welcome_text(u))
+        send_welcome(uid, u)
         return home(uid)
     if text.startswith("/game"):
         return api("sendDice", chat_id=uid, emoji="🎲")
@@ -1960,7 +2064,7 @@ def handle_business_message(m, edited=False):
         send(chat, "⚠️ الرسالة اتحذفت لأن فيها كلمة ممنوعة. التحذير رقم " + str(_n) + ". لو اتكررت هتتكتم.", bc=bc)
         return
     if new:
-        send(chat, welcome_text(u), bc=bc)
+        send_welcome(chat, u, bc)
         return
     customer_cmds(uid, text, bc=bc, chat=chat)
 
