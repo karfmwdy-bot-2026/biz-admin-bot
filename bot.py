@@ -1129,9 +1129,25 @@ def link_view():
          "1 اضغط على زر 'اذهب للاعدادات' بالأسفل.\n"
          "2 توجه إلى خيار 'المحادثة الآلية'.\n"
          "3 الصق يوزر البوت في حقل الإضافة.</pre>")
+    ph = get("link_photo")
     kb = [[{"text": "اذهب للاعدادات ↗", "url": "tg://settings"}],
-          [btn("رجوع", "m:admin", "danger")]]
+          [btn("🖼 تغيير الصورة" if ph else "🖼 إضافة صورة", "lphoto", "primary")]]
+    if ph:
+        kb.append([btn("🗑 حذف الصورة", "lphoto_del", "danger")])
+    kb.append([btn("رجوع", "m:admin", "danger")])
     return t, kb
+
+
+def send_link_screen(chat):
+    """The usage/linking screen, as a photo with the text as its caption when a photo is set."""
+    t, kb = link_view()
+    ph = get("link_photo")
+    if ph:
+        p = {"chat_id": chat, "photo": ph, "caption": t, "parse_mode": "HTML",
+             "reply_markup": {"inline_keyboard": kb}}
+        if api("sendPhoto", **p).get("ok"):
+            return
+    send(chat, t, kb, parse="HTML")
 
 
 def show(chat, mid, key):
@@ -1143,14 +1159,8 @@ def show(chat, mid, key):
         t = "⛔ تم تعطيل البوت. العملاء مش هيتردلهم." if on else "🟢 تم تفعيل البوت."
         return edit(chat, mid, t, BACK)
     if key == "welcome":
-        ph = get("welcome_photo")
         t = "رسالة الترحيب الحالية:\n\n" + get("welcome", DEFAULT_WELCOME) + "\n\n(استخدم {name} لاسم العميل)"
-        t += "\n\nالصورة: " + ("✅ موجودة وهتتبعت مع الرسالة." if ph else "❌ مفيش صورة.")
-        kb = [[btn("✏️ تعديل الرسالة", "set:welcome", "primary")],
-              [btn("🖼 تغيير الصورة" if ph else "🖼 إضافة صورة", "wphoto", "primary")]]
-        if ph:
-            kb.append([btn("🗑 حذف الصورة", "wphoto_del", "danger")])
-        return edit(chat, mid, t, kb + BACK)
+        return edit(chat, mid, t, [[btn("✏️ تعديل", "set:welcome", "primary")]] + BACK)
     if key == "calc":
         set_state(OWN(), "calc")
         return edit(chat, mid, "🧮 ابعت العملية الحسابية (مثال: 25*4+10). العملاء يقدروا يستخدموا /calc كمان.", BACK)
@@ -1252,6 +1262,9 @@ def show(chat, mid, key):
     if key == "link":
         if OWN() != ADMIN_ID:
             return edit(chat, mid, "⛔ مش مسموحلك.", BACK)
+        if get("link_photo"):
+            send_link_screen(chat)
+            return api("deleteMessage", chat_id=chat, message_id=mid)
         t, kb = link_view()
         return edit(chat, mid, t, kb, parse="HTML")
     if key == "freedays":
@@ -1496,11 +1509,11 @@ def handle_callback(cb):
         if row and row["kind"] == "reply":
             item_del("rbtn", row["k"]); item_del("rstk", row["k"])
         return show_list(chat, mid, key)
-    if d == "wphoto":
-        set_state(uid, "set:wphoto")
-        return edit(chat, mid, "ابعت الصورة اللي تتبعت مع رسالة الترحيب (صورة عادية، مش ملف).", BACK)
-    if d == "wphoto_del":
-        put("welcome_photo", "")
+    if d == "lphoto":
+        set_state(uid, "set:lphoto")
+        return edit(chat, mid, "ابعت الصورة اللي تتبعت مع كلام الاستخدام والربط (صورة عادية، مش ملف).", BACK)
+    if d == "lphoto_del":
+        put("link_photo", "")
         return edit(chat, mid, "✅ تم حذف الصورة.", BACK)
     if d.startswith("rbtn:") or d.startswith("rstk:"):
         kw = d.split(":", 1)[1]
@@ -1742,15 +1755,16 @@ def handle_admin_text(m):
                   [btn("⬅️ رجوع", "home", "primary")]])
             return True
         home(uid); return True
-    if st == "set:wphoto":
+    if st == "set:lphoto":
         ph = m.get("photo") or []
         if not ph:
             send(uid, "ابعت الصورة نفسها (مش ملف ولا ملصق).")
             return True
-        put("welcome_photo", ph[-1]["file_id"])
+        put("link_photo", ph[-1]["file_id"])
         set_state(uid, None)
-        send(uid, "✅ تم الحفظ.\nالصورة هتتبعت مع رسالة الترحيب.")
-        home(uid); return True
+        send(uid, "✅ تم الحفظ.\nالصورة هتتبعت مع كلام الاستخدام والربط.")
+        send_link_screen(uid)
+        return True
     if st.startswith("rbtn:"):
         kw = st.split(":", 1)[1]
         v = text.strip()
@@ -1836,18 +1850,6 @@ def welcome_text(u):
     return t + ("\n\n" + bio if bio else "")
 
 
-def send_welcome(chat, u, bc=None):
-    """The first message a member gets: the welcome text, with the tutorial photo when one is set."""
-    ph = get("welcome_photo")
-    if ph:
-        p = {"chat_id": chat, "photo": ph, "caption": welcome_text(u)}
-        if bc:
-            p["business_connection_id"] = bc
-        if api("sendPhoto", **p).get("ok"):
-            return
-    send(chat, welcome_text(u), bc=bc)
-
-
 def owner_exists(o):
     c = db(); r = c.execute("SELECT 1 FROM owners WHERE id=?", (o,)).fetchone(); c.close()
     return r is not None
@@ -1867,7 +1869,7 @@ def customer_flow(owner, m, start=False):
     if forced_prompt(uid):
         return
     if start:
-        send_welcome(uid, u)
+        send(uid, welcome_text(u))
         return home(uid)
     if text.startswith("/game"):
         return api("sendDice", chat_id=uid, emoji="🎲")
@@ -2064,7 +2066,7 @@ def handle_business_message(m, edited=False):
         send(chat, "⚠️ الرسالة اتحذفت لأن فيها كلمة ممنوعة. التحذير رقم " + str(_n) + ". لو اتكررت هتتكتم.", bc=bc)
         return
     if new:
-        send_welcome(chat, u, bc)
+        send(chat, welcome_text(u), bc=bc)
         return
     customer_cmds(uid, text, bc=bc, chat=chat)
 
