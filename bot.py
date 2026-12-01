@@ -35,6 +35,7 @@ def init():
     CREATE TABLE IF NOT EXISTS subs(uid INTEGER PRIMARY KEY, name TEXT, username TEXT, first INTEGER, sub_end INTEGER DEFAULT 0, cancelled INTEGER DEFAULT 0, act_ts INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS sched(id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER, at INTEGER, text TEXT, done INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, name TEXT, username TEXT, text TEXT, ts INTEGER, status INTEGER DEFAULT 0, admin_mid INTEGER DEFAULT 0, thread_mid INTEGER DEFAULT 0, is_open INTEGER DEFAULT 1);
+    CREATE TABLE IF NOT EXISTS warns(owner INTEGER, uid INTEGER, n INTEGER DEFAULT 0, ts INTEGER DEFAULT 0, PRIMARY KEY(owner,uid));
     """)
     try:
         c.execute("ALTER TABLE subs ADD COLUMN act_ts INTEGER DEFAULT 0")
@@ -851,18 +852,66 @@ def customer_cmds(uid, text, bc=None, chat=None):
     return False
 
 
-def violates(m, text):
+def violation(m, text):
+    """Why this message breaks the rules, or '' when it does not."""
     low = (text or "").lower()
     for r in items("banned"):
         if r["k"].lower() in low:
-            return True
+            return "كلمة: «" + r["k"] + "»"
     if flag("blk_link") and ("http://" in low or "https://" in low or "t.me/" in low or "@" in low):
-        return True
-    for key, fld in (("blk_photo", "photo"), ("blk_video", "video"), ("blk_voice", "voice"),
-                     ("blk_doc", "document"), ("blk_sticker", "sticker")):
+        return "لينك"
+    for key, fld, label in (("blk_photo", "photo", "صورة"), ("blk_video", "video", "فيديو"),
+                            ("blk_voice", "voice", "رسالة صوتية"), ("blk_doc", "document", "ملف"),
+                            ("blk_sticker", "sticker", "ملصق")):
         if flag(key) and fld in m:
-            return True
-    return False
+            return label
+    return ""
+
+
+def violates(m, text):
+    return bool(violation(m, text))
+
+
+def bump_warn(owner, uid):
+    c = db()
+    r = c.execute("SELECT n FROM warns WHERE owner=? AND uid=?", (owner, uid)).fetchone()
+    n = (r["n"] if r else 0) + 1
+    c.execute("REPLACE INTO warns VALUES(?,?,?,?)", (owner, uid, n, int(time.time())))
+    c.commit(); c.close()
+    return n
+
+
+def uname_of(owner, uid, fallback=""):
+    c = db(); r = c.execute("SELECT name FROM users WHERE owner=? AND id=?", (owner, uid)).fetchone(); c.close()
+    return (r["name"] if r and r["name"] else "") or (fallback or "") or str(uid)
+
+
+def mute_add(owner, uid):
+    c = db(); c.execute("INSERT OR IGNORE INTO items(owner,kind,k,v) VALUES(?,?,?,?)", (owner, "muted", str(uid), ""))
+    c.commit(); c.close()
+
+
+def notify_violation(owner, u, uid, reason, text, place):
+    """Count the warning and tell the owner in the bot. Returns the warning number."""
+    n = bump_warn(owner, uid)
+    if uid == owner:
+        return n
+    u = u or {}
+    name = u.get("first_name", "") or ""
+    un = u.get("username") or ""
+    body = ("🚫 كلمة ممنوعة\nالسبب: " + reason +
+            "\nالاسم: " + (name or "غير معروف") +
+            "\nاليوزر: " + (("@" + un) if un else "مفيش يوزر") +
+            "\nالـ ID: " + str(uid) +
+            "\nالمكان: " + place)
+    if text:
+        body += "\nالرسالة: " + text[:200]
+    body += "\nالتحذيرات: " + str(n)
+    try:
+        send(owner, body)
+    except Exception:
+        pass
+    return n
 
 
 _FCACHE = {}
@@ -1693,6 +1742,15 @@ def handle_message(m):
             return
         owner = g["owner"]; CTX.owner = owner
         if uid == owner:
+            if text.strip() in ("كتم", "اكتم"):
+                rep_ = m.get("reply_to_message") or {}
+                tgt = (rep_.get("from") or {}).get("id")
+                if not tgt:
+                    send(owner, "للرد على رسالة العضو اكتب «كتم» كرد على رسالته.")
+                    return
+                mute_add(owner, tgt)
+                api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
+                send(owner, "✅ تم كتم " + uname_of(owner, tgt, (rep_.get("from") or {}).get("first_name", "")) + " (" + str(tgt) + ")")
             return
         if g_banned(uid):
             api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
@@ -1708,6 +1766,7 @@ def handle_message(m):
             api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
             if not is_muted(uid):
                 send(chat["id"], f"⚠️ {u.get('first_name','')} الرسالة اتحذفت لأنها مخالفة.")
+                notify_violation(owner, u, uid, violation(m, text) or "مخالفة", text, "الجروب")
         return
     if chat["type"] != "private" or not uid:
         return
@@ -1792,7 +1851,12 @@ def handle_business_message(m, edited=False):
     c = db()
     if uid == owner:
         c.execute("REPLACE INTO bmsgs VALUES(?,?,?,?,?,?)", (bc, chat, m["message_id"], 0, text, int(time.time())))
-        c.commit(); c.close(); return
+        c.commit(); c.close()
+        if text.strip() in ("كتم", "اكتم"):
+            mute_add(owner, chat)
+            api("deleteBusinessMessages", business_connection_id=bc, message_ids=[m["message_id"]])
+            send(owner, "✅ تم كتم " + uname_of(owner, chat) + " (" + str(chat) + ")")
+        return
     if edited:
         old = c.execute("SELECT text FROM bmsgs WHERE bc=? AND chat=? AND mid=?", (bc, chat, m["message_id"])).fetchone()
         c.execute("REPLACE INTO bmsgs VALUES(?,?,?,?,?,?)", (bc, chat, m["message_id"], uid, text, int(time.time())))
@@ -1810,8 +1874,14 @@ def handle_business_message(m, edited=False):
     if forced_prompt(uid, chat=chat, bc=bc):
         return
     new = register(owner, u)
-    if is_muted(uid) or is_banned(uid) or violates(m, text):
+    if is_muted(uid) or is_banned(uid):
         api("deleteBusinessMessages", business_connection_id=bc, message_ids=[m["message_id"]])
+        return
+    _v = violation(m, text)
+    if _v:
+        api("deleteBusinessMessages", business_connection_id=bc, message_ids=[m["message_id"]])
+        _n = notify_violation(owner, u, uid, _v, text, "شات البزنس")
+        send(chat, "⚠️ الرسالة اتحذفت لأن فيها كلمة ممنوعة. التحذير رقم " + str(_n) + ".", bc=bc)
         return
     if new:
         send(chat, welcome_text(u), bc=bc)
