@@ -32,6 +32,7 @@ def init():
     CREATE TABLE IF NOT EXISTS conns(bc TEXT PRIMARY KEY, owner INTEGER, enabled INTEGER DEFAULT 1);
     CREATE TABLE IF NOT EXISTS groups(chat INTEGER PRIMARY KEY, owner INTEGER);
     CREATE TABLE IF NOT EXISTS bmsgs(bc TEXT, chat INTEGER, mid INTEGER, uid INTEGER, text TEXT, ts INTEGER, PRIMARY KEY(bc,chat,mid));
+    CREATE TABLE IF NOT EXISTS subs(uid INTEGER PRIMARY KEY, name TEXT, username TEXT, first INTEGER, sub_end INTEGER DEFAULT 0, cancelled INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS sched(id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER, at INTEGER, text TEXT, done INTEGER DEFAULT 0);
     """)
     c.commit(); c.close()
@@ -141,7 +142,7 @@ def main_kb():
         for key, label, st in row:
             t = label + ICON
             if key == "forced":
-                t = label + (" ✅" if get("forced_ch") else " ❌")
+                t = label + (" ✅" if gget("forced_ch") else " ❌")
             if key == "toggle":
                 t = label + (" 🟢" if flag("enabled", "1") else " ⛔")
             if key == "watch":
@@ -154,7 +155,7 @@ def main_kb():
 def header():
     bc = owner_bc()
     link = "🔔 متصل" if bc else "🔕 غير متصل (اربط البوت من إعدادات تيليجرام بزنس)"
-    return f"حالة الربط: {link}\n💎 الصلاحية: مجاني\n\n💬 اختر من القائمة"
+    return f"حالة الربط: {link}\n{sub_line(OWN())}\n\n💬 اختر من القائمة"
 
 
 def home(chat, mid=None):
@@ -207,6 +208,104 @@ def g_muted(uid):
     return uid != ADMIN_ID and g_has("gmute", uid)
 
 
+TRIAL_SEC = 24 * 3600
+EXPIRED_MSG = "⛔ انتهت فترة اشتراكك. تواصل مع صاحب البوت لتجديد الاشتراك."
+
+
+def ensure_sub(uid, name="", username=""):
+    c = db()
+    c.execute("INSERT OR IGNORE INTO subs(uid,name,username,first) VALUES(?,?,?,?)", (uid, name or "", (username or "").lower(), int(time.time())))
+    if name or username:
+        c.execute("UPDATE subs SET name=?, username=? WHERE uid=?", (name or "", (username or "").lower(), uid))
+    c.commit(); c.close()
+
+
+def sub_info(uid):
+    """(status, end_ts). status: admin, none, sub, trial, expired."""
+    if uid == ADMIN_ID:
+        return "admin", 0
+    c = db(); r = c.execute("SELECT * FROM subs WHERE uid=?", (uid,)).fetchone(); c.close()
+    if not r:
+        return "none", 0
+    now = time.time()
+    if r["sub_end"] > now:
+        return "sub", r["sub_end"]
+    if not r["cancelled"] and r["sub_end"] == 0 and r["first"] + TRIAL_SEC > now:
+        return "trial", r["first"] + TRIAL_SEC
+    end = r["sub_end"] or (r["first"] + TRIAL_SEC)
+    return "expired", end
+
+
+def sub_line(uid):
+    st, end = sub_info(uid)
+    left = end - time.time()
+    if st == "admin":
+        return "💎 الصلاحية: أدمن (بدون انتهاء)"
+    if st == "sub":
+        return "💎 الصلاحية: مشترك - باقي %d يوم" % max(1, -(-int(left) // 86400))
+    if st == "trial":
+        return "💎 الصلاحية: تجربة مجانية - باقي %d ساعة" % max(1, -(-int(left) // 3600))
+    return "💎 الصلاحية: منتهية"
+
+
+def fmt_ts(ts):
+    return datetime.datetime.fromtimestamp(ts, TZ).strftime("%Y-%m-%d %H:%M")
+
+
+def find_sub_user(q):
+    q = q.strip()
+    c = db()
+    if q.lstrip("-").isdigit():
+        r = c.execute("SELECT * FROM subs WHERE uid=?", (int(q),)).fetchone()
+    else:
+        r = c.execute("SELECT * FROM subs WHERE username=?", (q.lstrip("@").lower(),)).fetchone()
+    c.close()
+    return r
+
+
+def sub_user_label(r):
+    n = r["name"] or "-"
+    return f"{n}" + (f" @{r['username']}" if r["username"] else "") + f" ({r['uid']})"
+
+
+def sub_card(uid):
+    c = db(); r = c.execute("SELECT * FROM subs WHERE uid=?", (uid,)).fetchone(); c.close()
+    st, end = sub_info(uid)
+    name = {"sub": "مشترك", "trial": "تجربة مجانية", "expired": "منتهي", "none": "-", "admin": "أدمن"}[st]
+    t = "👤 " + sub_user_label(r) + "\nالحالة: " + name + (("\nينتهي: " + fmt_ts(end)) if st in ("sub", "trial") else (("\nانتهى: " + fmt_ts(end)) if st == "expired" else ""))
+    kb = [[btn("تفعيل %s" % lbl, "gs:a:%d:a:%d" % (uid, d), "success") for lbl, d in (("يوم", 1), ("7 أيام", 7), ("30 يوم", 30))],
+          [btn("تفعيل مدة مخصصة", "gs:c:%d:a" % uid, "success")],
+          [btn("تمديد %s" % lbl, "gs:a:%d:e:%d" % (uid, d), "primary") for lbl, d in (("يوم", 1), ("7 أيام", 7), ("30 يوم", 30))],
+          [btn("تمديد مدة مخصصة", "gs:c:%d:e" % uid, "primary")],
+          [btn("🛑 إلغاء الاشتراك", "gs:x:%d" % uid, "danger")],
+          [btn("↩️ إدارة الاشتراكات", "gs:menu", "primary")]]
+    return t, kb
+
+
+def apply_sub(uid, mode, days):
+    now = int(time.time())
+    c = db(); r = c.execute("SELECT sub_end FROM subs WHERE uid=?", (uid,)).fetchone()
+    base = max(r["sub_end"], now) if (mode == "e" and r) else now
+    c.execute("UPDATE subs SET sub_end=?, cancelled=0 WHERE uid=?", (base + days * 86400, uid)); c.commit(); c.close()
+
+
+def subs_menu_text():
+    c = db(); rows = c.execute("SELECT uid FROM subs ORDER BY first DESC").fetchall(); c.close()
+    lines = []; cnt = {"sub": 0, "trial": 0, "expired": 0}
+    for rr in rows:
+        st, end = sub_info(rr["uid"])
+        if st in cnt:
+            cnt[st] += 1
+            c = db(); r = c.execute("SELECT * FROM subs WHERE uid=?", (rr["uid"],)).fetchone(); c.close()
+            tag = {"sub": "✅ مشترك حتى ", "trial": "🕐 تجربة حتى ", "expired": "⛔ انتهى في "}[st]
+            lines.append(sub_user_label(r) + "\n   " + tag + fmt_ts(end))
+    t = (f"👥 إدارة الاشتراكات\nمشتركين: {cnt['sub']} | تجربة: {cnt['trial']} | منتهي: {cnt['expired']}\n\n"
+         + ("\n".join(lines[:30]) if lines else "مفيش مستخدمين لسه."))
+    if len(lines) > 30:
+        t += f"\n... و{len(lines) - 30} كمان"
+    return t
+
+
 def closed_msg(uid):
     """Text shown to a non-admin panel user when the bot is closed or in maintenance, else None."""
     if uid == ADMIN_ID:
@@ -215,6 +314,8 @@ def closed_msg(uid):
         return gget("maint_msg") or "🛠 البوت في صيانة دلوقتي، ارجع بعد شوية."
     if gget("open", "1") != "1":
         return "🔒 البوت مقفول حالياً."
+    if sub_info(uid)[0] == "expired":
+        return EXPIRED_MSG
     return None
 
 
@@ -375,12 +476,32 @@ def violates(m, text):
     return False
 
 
+_FCACHE = {}
+
+
 def is_forced_ok(uid):
-    ch = get("forced_ch")
-    if not ch or uid == OWN():
+    ch = gget("forced_ch")
+    if not ch or uid == ADMIN_ID:
+        return True
+    k = (ch, uid)
+    if _FCACHE.get(k, 0) > time.time():
         return True
     r = api("getChatMember", chat_id=ch, user_id=uid)
-    return r.get("ok") and r["result"]["status"] in ("member", "administrator", "creator", "restricted")
+    ok = bool(r.get("ok") and r["result"]["status"] in ("member", "administrator", "creator", "restricted"))
+    if ok:
+        _FCACHE[k] = time.time() + 120
+    return ok
+
+
+def forced_prompt(uid):
+    """If the user must join the channel first, send the prompt and return True."""
+    if is_forced_ok(uid):
+        return False
+    ch = gget("forced_ch")
+    link = "https://t.me/" + ch.lstrip("@") if ch.startswith("@") else None
+    kb = [[{"text": "📢 اشترك في القناة", "url": link}]] if link else None
+    send(uid, "لازم تشترك في القناة الأول عشان تكمل، وبعدين ابعت /start تاني.", kb)
+    return True
 
 
 # ---------------- admin panel ----------------
@@ -401,13 +522,6 @@ def show(chat, mid, key):
         put("enabled", "0" if on else "1")
         t = "⛔ تم تعطيل البوت. العملاء مش هيتردلهم." if on else "🟢 تم تفعيل البوت."
         return edit(chat, mid, t, BACK)
-    if key == "forced":
-        ch = get("forced_ch")
-        t = "📌 الاشتراك الإجباري\nالقناة الحالية: " + (ch or "غير محددة") + "\nالبوت لازم يكون أدمن في القناة."
-        kb = [[btn("✏️ تحديد القناة", "set:forced", "primary")]]
-        if ch:
-            kb.append([btn("❌ إلغاء الاشتراك الإجباري", "clr:forced", "danger")])
-        return edit(chat, mid, t, kb + BACK)
     if key == "welcome":
         t = "رسالة الترحيب الحالية:\n\n" + get("welcome", DEFAULT_WELCOME) + "\n\n(استخدم {name} لاسم العميل)"
         return edit(chat, mid, t, [[btn("✏️ تعديل", "set:welcome", "primary")]] + BACK)
@@ -471,12 +585,24 @@ def show(chat, mid, key):
         t = (f"👑 لوحة الأدمن (ليك إنت بس)\nالبوت: {'مفتوح 🟢' if op else 'مقفول 🔒'}\nالصيانة: {'شغالة 🛠' if mt else 'مقفولة'}\n"
              f"مستخدمين البوت: {no}\nإجمالي العملاء: {nc}\nحسابات بزنس متصلة: {nb}\n"
              f"محظورين: {ng} | مكتومين: {nm}")
+        fch = gget("forced_ch")
+        t += "\nالاشتراك الإجباري: " + (fch if fch else "مقفول")
         kb = [[btn("🔒 قفل البوت" if op else "🟢 فتح البوت", "g:open", "danger" if op else "success")],
+              [btn("📌 الاشتراك الإجباري", "g:forced", "primary"), btn("👥 إدارة الاشتراكات", "gs:menu", "primary")],
               [btn("🛠 إيقاف الصيانة" if mt else "🛠 تشغيل الصيانة", "g:maint", "danger" if not mt else "success"),
                btn("✏️ رسالة الصيانة", "set:maint", "primary")],
               [btn("⛔ حظر / فك حظر", "m:gbans", "danger"), btn("🔇 كتم / فك كتم", "m:gmutes", "primary")],
               [btn("🔄 تحديث", "m:admin", "success")]]
         return edit(chat, mid, t, kb + BACK)
+    if key in ("gforced", "forced"):
+        ch = gget("forced_ch")
+        if OWN() != ADMIN_ID:
+            return edit(chat, mid, "📌 الاشتراك الإجباري\n" + (("مفعّل على القناة: " + ch) if ch else "مش مفعّل دلوقتي.") + "\n(الإعداد ده للأدمن بس)", BACK)
+        t = "📌 الاشتراك الإجباري (لكل مستخدمي البوت)\nالقناة الحالية: " + (ch or "غير محددة") + "\nالبوت لازم يكون أدمن في القناة."
+        kb = [[btn("✏️ تحديد القناة", "set:gforced", "primary")]]
+        if ch:
+            kb.append([btn("❌ إلغاء الاشتراك الإجباري", "g:fclr", "danger")])
+        return edit(chat, mid, t, kb + [[btn("↩️ لوحة الأدمن", "m:admin", "primary")]])
     if key == "sub":
         return edit(chat, mid, "💎 الاشتراك\nالبوت مجاني ومفيش اشتراك.", BACK)
     if key == "games":
@@ -513,7 +639,6 @@ def show(chat, mid, key):
 
 
 PROMPTS = {
-    "forced": "ابعت يوزر القناة (مثال @mychannel) أو رقمها:",
     "welcome": "ابعت رسالة الترحيب الجديدة (تقدر تكتب {name} لاسم العميل):",
     "bc": "ابعت نص الإذاعة دلوقتي:",
     "bio": "ابعت النبذة الجديدة (حتى 300 حرف):",
@@ -534,10 +659,42 @@ def handle_callback(cb):
         if cm and not (g_banned(uid) or g_muted(uid)):
             send(uid, cm)
         return
+    if forced_prompt(uid):
+        return
     CTX.owner = uid
     c = db(); c.execute("INSERT OR IGNORE INTO owners VALUES(?,?,?)", (uid, cb["from"].get("first_name", ""), int(time.time()))); c.commit(); c.close()
     d = cb["data"]
-    if any(x in d for x in ("gbans", "gmutes", "g:open", "g:maint", "set:maint", "m:admin")):
+    if d.startswith("gs:"):
+        if uid != ADMIN_ID:
+            return
+        p = d.split(":")
+        back = [[btn("↩️ لوحة الأدمن", "m:admin", "primary")]]
+        if p[1] == "menu":
+            set_state(uid, None)
+            return edit(chat, mid, subs_menu_text(), [[btn("🔎 بحث بالـ ID أو اليوزر", "gs:find", "primary")]] + back)
+        if p[1] == "find":
+            set_state(uid, "gs:find"); return edit(chat, mid, "ابعت الـ ID أو اليوزر (مثال @name) بتاع المستخدم:", [[btn("↩️ إدارة الاشتراكات", "gs:menu", "primary")]])
+        if p[1] in ("a", "c", "x"):
+            tu = int(p[2])
+            if not find_sub_user(str(tu)):
+                return edit(chat, mid, "المستخدم مش موجود.", back)
+            if p[1] == "a":
+                apply_sub(tu, p[3], int(p[4]))
+            elif p[1] == "x":
+                c = db(); c.execute("UPDATE subs SET sub_end=0, cancelled=1 WHERE uid=?", (tu,)); c.commit(); c.close()
+            else:
+                set_state(uid, "gs:days:%d:%s" % (tu, p[3]))
+                return edit(chat, mid, "ابعت عدد الأيام (رقم من 1 لـ 3650):", [[btn("↩️ إدارة الاشتراكات", "gs:menu", "primary")]])
+            t, kb = sub_card(tu)
+            return edit(chat, mid, "✅ تم.\n\n" + t, kb)
+        return
+    if "forced" in d and d not in ("g:forced", "set:gforced", "m:forced"):
+        return
+    if d == "g:fclr":
+        if uid == ADMIN_ID:
+            gput("forced_ch", ""); _FCACHE.clear(); return show(chat, mid, "gforced")
+        return
+    if any(x in d for x in ("gbans", "gmutes", "g:open", "g:maint", "set:maint", "m:admin", "g:forced", "set:gforced")):
         if uid != ADMIN_ID:
             return
         if "gbans" in d or "gmutes" in d:
@@ -546,6 +703,10 @@ def handle_callback(cb):
             gput("open", "0" if gget("open", "1") == "1" else "1"); return show(chat, mid, "admin")
         if d == "g:maint":
             gput("maint", "0" if gget("maint") == "1" else "1"); return show(chat, mid, "admin")
+        if d == "g:forced":
+            return show(chat, mid, "gforced")
+        if d == "set:gforced":
+            set_state(uid, "set:gforced"); return edit(chat, mid, "ابعت يوزر القناة (مثال @mychannel) أو رقمها:", BACK)
         if d == "set:maint":
             set_state(uid, "set:maint"); return edit(chat, mid, "ابعت رسالة الصيانة اللي هتظهر للمستخدمين:", BACK)
     if d == "home":
@@ -561,8 +722,6 @@ def handle_callback(cb):
         return show_list(chat, mid, key)
     if d.startswith("set:"):
         k = d[4:]; set_state(uid, "set:" + k); return edit(chat, mid, PROMPTS[k], BACK)
-    if d == "clr:forced":
-        put("forced_ch", ""); return show(chat, mid, "forced")
     if d.startswith("mt:"):
         k = d[3:]; put(k, "0" if flag(k) else "1"); return edit(chat, mid, "🎞 إدارة الميديا", media_kb())
     if d.startswith("delsch:"):
@@ -635,6 +794,32 @@ def handle_admin_text(m):
     st = get_state(uid)
     if not st:
         return False
+    if st == "set:gforced":
+        if uid != ADMIN_ID:
+            set_state(uid, None); return True
+        ch = text.strip()
+        if owner_admin_of(ch, uid):
+            gput("forced_ch", ch); _FCACHE.clear(); set_state(uid, None)
+            send(uid, "✅ اتفعل الاشتراك الإجباري على " + ch); home(uid)
+        else:
+            send(uid, "لازم تكون أدمن في القناة والبوت كمان أدمن فيها، واليوزر صح.")
+        return True
+    if st.startswith("gs:"):
+        if uid != ADMIN_ID:
+            set_state(uid, None); return True
+        p = st.split(":")
+        if p[1] == "find":
+            r = find_sub_user(text)
+            if not r:
+                send(uid, "مش لاقي المستخدم ده. لازم يكون فتح البوت وبعت /start الأول. جرب ID أو يوزر تاني:"); return True
+            set_state(uid, None); t, kb = sub_card(r["uid"]); send(uid, t, kb); return True
+        if p[1] == "days":
+            tx = text.strip()
+            if not (tx.isdigit() and 1 <= int(tx) <= 3650):
+                send(uid, "ابعت رقم صحيح من 1 لـ 3650:"); return True
+            tu = int(p[2]); apply_sub(tu, p[3], int(tx)); set_state(uid, None)
+            t, kb = sub_card(tu); send(uid, "✅ تم.\n\n" + t, kb); return True
+        set_state(uid, None); return True
     if st in ("add:gbans", "add:gmutes", "set:maint"):
         if uid != ADMIN_ID:
             set_state(uid, None); return True
@@ -665,12 +850,6 @@ def handle_admin_text(m):
         k = st[4:]
         if k == "welcome":
             put("welcome", text); send(uid, "✅ اتحفظت رسالة الترحيب.")
-        elif k == "forced":
-            ch = text.strip()
-            if owner_admin_of(ch, uid):
-                put("forced_ch", ch); send(uid, "✅ اتفعل الاشتراك الإجباري على " + ch)
-            else:
-                send(uid, "لازم تكون أدمن في القناة والبوت كمان أدمن فيها، واليوزر صح."); return True
         elif k == "bio":
             put("bio", text[:300])
             send(uid, "✅ اتغيرت النبذة. بتظهر للعملاء تحت رسالة الترحيب.")
@@ -742,11 +921,7 @@ def customer_flow(owner, m, start=False):
         return
     if is_muted(uid) or is_banned(uid):
         return
-    if not is_forced_ok(uid):
-        ch = get("forced_ch")
-        link = "https://t.me/" + ch.lstrip("@") if ch.startswith("@") else None
-        kb = [[{"text": "📢 اشترك في القناة", "url": link}]] if link else None
-        send(uid, "لازم تشترك في القناة الأول عشان تكمل، وبعدين ابعت /start تاني.", kb)
+    if forced_prompt(uid):
         return
     if start:
         return send(uid, welcome_text(u))
@@ -802,9 +977,12 @@ def handle_message(m):
         set_ctx(uid, int(parts[1]))
         return customer_flow(int(parts[1]), m, start=True)
     if cmd in ("/start", "/admin", "/panel"):
+        ensure_sub(uid, u.get("first_name", ""), u.get("username", ""))
         cm = closed_msg(uid)
         if cm:
             return send(uid, cm)
+        if forced_prompt(uid):
+            return
         CTX.owner = uid
         c = db(); c.execute("INSERT OR IGNORE INTO owners VALUES(?,?,?)", (uid, u.get("first_name", ""), int(time.time()))); c.commit(); c.close()
         set_ctx(uid, None); set_state(uid, None)
@@ -816,7 +994,7 @@ def handle_message(m):
     o = get_ctx(uid)
     if o:
         return customer_flow(o, m)
-    send(uid, "اضغط /start عشان تفتح لوحة التحكم.")
+    send(uid, closed_msg(uid) or "اضغط /start عشان تفتح لوحة التحكم.")
 
 
 def handle_business_connection(bcn):
@@ -827,6 +1005,7 @@ def handle_business_connection(bcn):
     c.execute("INSERT OR IGNORE INTO owners VALUES(?,?,?)", (owner, bcn["user"].get("first_name", ""), int(time.time())))
     c.execute("REPLACE INTO conns VALUES(?,?,?)", (bcn["id"], owner, en))
     c.commit(); c.close()
+    ensure_sub(owner, bcn["user"].get("first_name", ""), bcn["user"].get("username", ""))
     send(owner, "🔔 تم ربط البوت بحساب البزنس." if en else "🔕 تم فصل البوت من حساب البزنس.")
 
 
