@@ -32,9 +32,13 @@ def init():
     CREATE TABLE IF NOT EXISTS conns(bc TEXT PRIMARY KEY, owner INTEGER, enabled INTEGER DEFAULT 1);
     CREATE TABLE IF NOT EXISTS groups(chat INTEGER PRIMARY KEY, owner INTEGER);
     CREATE TABLE IF NOT EXISTS bmsgs(bc TEXT, chat INTEGER, mid INTEGER, uid INTEGER, text TEXT, ts INTEGER, PRIMARY KEY(bc,chat,mid));
-    CREATE TABLE IF NOT EXISTS subs(uid INTEGER PRIMARY KEY, name TEXT, username TEXT, first INTEGER, sub_end INTEGER DEFAULT 0, cancelled INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS subs(uid INTEGER PRIMARY KEY, name TEXT, username TEXT, first INTEGER, sub_end INTEGER DEFAULT 0, cancelled INTEGER DEFAULT 0, act_ts INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS sched(id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER, at INTEGER, text TEXT, done INTEGER DEFAULT 0);
     """)
+    try:
+        c.execute("ALTER TABLE subs ADD COLUMN act_ts INTEGER DEFAULT 0")
+    except Exception:
+        pass
     c.commit(); c.close()
 
 
@@ -208,6 +212,128 @@ def g_muted(uid):
     return uid != ADMIN_ID and g_has("gmute", uid)
 
 
+SUB_MODE_KEY = "sub_mode"
+
+
+def sub_mode_on():
+    """Global admin switch: True = subscription mode, False = free for everyone."""
+    return gget(SUB_MODE_KEY, "0") == "1"
+
+
+def sub_mode_ts():
+    try:
+        return int(gget("sub_mode_ts", "0") or 0)
+    except Exception:
+        return 0
+
+
+FD_NAMES = {5: "السبت", 6: "الأحد", 0: "الاثنين", 1: "الثلاثاء", 2: "الأربعاء", 3: "الخميس", 4: "الجمعة"}
+
+
+def fd_enabled():
+    return gget("fd_on", "1") == "1"
+
+
+def _fd_json(k):
+    try:
+        v = json.loads(gget(k, "[]") or "[]")
+        return v if isinstance(v, list) else []
+    except Exception:
+        return []
+
+
+def fd_days_list():
+    out = []
+    for x in _fd_json("fd_days"):
+        try:
+            out.append(int(x))
+        except Exception:
+            continue
+    return out
+
+
+def fd_ranges_list():
+    out = []
+    for it in _fd_json("fd_ranges"):
+        try:
+            a = str(it[0]); b = str(it[1]) if len(it) > 1 else a
+            out.append([a, b])
+        except Exception:
+            continue
+    return out
+
+
+def _fd_free_date(d):
+    if not fd_enabled():
+        return False
+    if d.weekday() in fd_days_list():
+        return True
+    iso = d.isoformat()
+    for a, b in fd_ranges_list():
+        if a <= iso <= b:
+            return True
+    return False
+
+
+def is_free_day(ts=None):
+    return _fd_free_date(datetime.datetime.fromtimestamp(ts or time.time(), TZ).date())
+
+
+def fd_settle():
+    """For every free day that has fully passed, push each trial and subscription forward one day, so countdowns pause on free days."""
+    try:
+        today = datetime.datetime.now(TZ).date()
+        yday = today - datetime.timedelta(days=1)
+        cur = yday
+        last = gget("fd_last", "")
+        if last:
+            try:
+                cur = datetime.date.fromisoformat(last) + datetime.timedelta(days=1)
+            except Exception:
+                cur = yday
+        if cur > yday:
+            return 0
+        shift = 0
+        while cur <= yday:
+            if _fd_free_date(cur):
+                shift += 1
+            cur += datetime.timedelta(days=1)
+        gput("fd_last", yday.isoformat())
+        if shift:
+            c = db()
+            c.execute("UPDATE subs SET first=first+?", (shift * 86400,))
+            c.execute("UPDATE subs SET sub_end=sub_end+? WHERE sub_end>0", (shift * 86400,))
+            c.commit(); c.close()
+        return shift
+    except Exception as e:
+        print("fd_settle error", repr(e), flush=True)
+        return 0
+
+
+def freedays_view():
+    on = fd_enabled(); days = fd_days_list(); rngs = fd_ranges_list()
+    t = "🎁 الأيام المجانية (لكل المستخدمين)\nالحالة: " + ("مفعّلة ✅" if on else "متوقفة ❌")
+    t += "\nأيام الأسبوع: " + ("، ".join(FD_NAMES[d] for d in sorted(days)) if days else "مفيش")
+    t += "\nتواريخ محددة: " + ("، ".join(a if a == b else a + " → " + b for a, b in rngs) if rngs else "مفيش")
+    t += "\nالنهاردة: " + ("يوم مجاني 🎉" if is_free_day() else "يوم عادي")
+    t += "\n\nفي اليوم المجاني الكل بيدخل عادي والصلاحية بتظهر \"يوم مجاني\"، والعدّاد بيقف: الأيام المجانية مش بتتحسب من التجربة ولا من الاشتراك."
+    kb = []
+    order = [5, 6, 0, 1, 2, 3, 4]
+    for i in range(0, len(order), 2):
+        row = []
+        for d in order[i:i + 2]:
+            row.append(btn(("✅ " if d in days else "▫️ ") + FD_NAMES[d], "fd:t:%d" % d, "success" if d in days else "primary"))
+        kb.append(row)
+    kb.append([btn("➕ إضافة تاريخ أو مدى", "fd:add", "primary")])
+    for i, (a, b) in enumerate(rngs[:8]):
+        kb.append([btn("❌ حذف " + (a if a == b else a + " → " + b), "fd:del:%d" % i, "danger")])
+    kb.append([btn("⏸ إيقاف الأيام المجانية" if on else "▶️ تشغيل الأيام المجانية", "fd:on", "danger" if on else "success")])
+    if days or rngs:
+        kb.append([btn("🗑 مسح كل الأيام", "fd:clear", "danger")])
+    kb.append([btn("↩️ لوحة الأدمن", "m:admin", "primary")])
+    return t, kb
+
+
 TRIAL_SEC = 24 * 3600
 EXPIRED_MSG = "⛔ انتهت فترة اشتراكك. تواصل مع صاحب البوت لتجديد الاشتراك."
 
@@ -220,8 +346,8 @@ def ensure_sub(uid, name="", username=""):
     c.commit(); c.close()
 
 
-def sub_info(uid):
-    """(status, end_ts). status: admin, none, sub, trial, expired."""
+def sub_raw(uid):
+    """The user's own subscription state, ignoring the free-mode switch and free days."""
     if uid == ADMIN_ID:
         return "admin", 0
     c = db(); r = c.execute("SELECT * FROM subs WHERE uid=?", (uid,)).fetchone(); c.close()
@@ -230,10 +356,45 @@ def sub_info(uid):
     now = time.time()
     if r["sub_end"] > now:
         return "sub", r["sub_end"]
-    if not r["cancelled"] and r["sub_end"] == 0 and r["first"] + TRIAL_SEC > now:
-        return "trial", r["first"] + TRIAL_SEC
-    end = r["sub_end"] or (r["first"] + TRIAL_SEC)
+    base = max(r["first"], sub_mode_ts())
+    if not r["cancelled"] and r["sub_end"] == 0 and base + TRIAL_SEC > now:
+        return "trial", base + TRIAL_SEC
+    end = r["sub_end"] or (base + TRIAL_SEC)
     return "expired", end
+
+
+def sub_info(uid):
+    """(status, end_ts). status: admin, free, freeday, none, sub, trial, expired."""
+    if uid == ADMIN_ID:
+        return "admin", 0
+    if not sub_mode_on():
+        return "free", 0
+    if is_free_day():
+        return "freeday", 0
+    return sub_raw(uid)
+
+
+def fmt_day(ts):
+    try:
+        return datetime.datetime.fromtimestamp(int(ts), TZ).strftime("%Y-%m-%d")
+    except Exception:
+        return "-"
+
+
+def sub_act_ts(r):
+    try:
+        return int(r["act_ts"] or 0)
+    except Exception:
+        return 0
+
+
+def sub_left_text(end):
+    left = int(end - time.time())
+    if left <= 0:
+        return "انتهى"
+    if left >= 86400:
+        return "%d يوم" % max(1, -(-left // 86400))
+    return "%d ساعة" % max(1, -(-left // 3600))
 
 
 def sub_line(uid):
@@ -241,6 +402,10 @@ def sub_line(uid):
     left = end - time.time()
     if st == "admin":
         return "💎 الصلاحية: أدمن (بدون انتهاء)"
+    if st == "free":
+        return "💎 الصلاحية: مجاني"
+    if st == "freeday":
+        return "💎 الصلاحية: يوم مجاني"
     if st == "sub":
         return "💎 الصلاحية: مشترك - باقي %d يوم" % max(1, -(-int(left) // 86400))
     if st == "trial":
@@ -271,8 +436,30 @@ def sub_user_label(r):
 def sub_card(uid):
     c = db(); r = c.execute("SELECT * FROM subs WHERE uid=?", (uid,)).fetchone(); c.close()
     st, end = sub_info(uid)
-    name = {"sub": "مشترك", "trial": "تجربة مجانية", "expired": "منتهي", "none": "-", "admin": "أدمن"}[st]
-    t = "👤 " + sub_user_label(r) + "\nالحالة: " + name + (("\nينتهي: " + fmt_ts(end)) if st in ("sub", "trial") else (("\nانتهى: " + fmt_ts(end)) if st == "expired" else ""))
+    name = {"sub": "مشترك", "trial": "تجربة مجانية", "expired": "منتهي", "none": "-", "admin": "أدمن", "free": "مجاني", "freeday": "يوم مجاني"}[st]
+    raw_st, raw_end = sub_raw(uid)
+    lines = ["👤 " + sub_user_label(r), "الحالة: " + name]
+    act = sub_act_ts(r)
+    trial_start = max(int(r["first"] or 0), sub_mode_ts())
+    if raw_st == "sub":
+        lines.append("تاريخ التفعيل: " + fmt_ts(act or trial_start))
+        lines.append("تاريخ الانتهاء: " + fmt_ts(raw_end))
+        lines.append("باقي: " + sub_left_text(raw_end))
+    elif raw_st == "trial":
+        lines.append("بداية التجربة: " + fmt_ts(trial_start))
+        lines.append("تاريخ الانتهاء: " + fmt_ts(raw_end))
+        lines.append("باقي: " + sub_left_text(raw_end))
+    elif raw_st == "expired":
+        lines.append(("تاريخ التفعيل: " + fmt_ts(act)) if act else ("بداية التجربة: " + fmt_ts(trial_start)))
+        lines.append("تاريخ الانتهاء: " + fmt_ts(raw_end))
+        lines.append("باقي: انتهى")
+    elif raw_st == "none":
+        lines.append("لسه مفيش اشتراك ولا تجربة محفوظة.")
+    if st == "freeday":
+        lines.append("النهاردة يوم مجاني 🎁 (العدّاد واقف)")
+    if st == "free":
+        lines.append("نظام الاشتراك متوقف — مفيش اشتراك مطلوب.")
+    t = "\n".join(lines)
     kb = [[btn("تفعيل %s" % lbl, "gs:a:%d:a:%d" % (uid, d), "success") for lbl, d in (("يوم", 1), ("7 أيام", 7), ("30 يوم", 30))],
           [btn("تفعيل مدة مخصصة", "gs:c:%d:a" % uid, "success")],
           [btn("تمديد %s" % lbl, "gs:a:%d:e:%d" % (uid, d), "primary") for lbl, d in (("يوم", 1), ("7 أيام", 7), ("30 يوم", 30))],
@@ -284,22 +471,44 @@ def sub_card(uid):
 
 def apply_sub(uid, mode, days):
     now = int(time.time())
-    c = db(); r = c.execute("SELECT sub_end FROM subs WHERE uid=?", (uid,)).fetchone()
+    c = db(); r = c.execute("SELECT sub_end, act_ts FROM subs WHERE uid=?", (uid,)).fetchone()
     base = max(r["sub_end"], now) if (mode == "e" and r) else now
-    c.execute("UPDATE subs SET sub_end=?, cancelled=0 WHERE uid=?", (base + days * 86400, uid)); c.commit(); c.close()
+    act = int(r["act_ts"] or 0) if r else 0
+    if mode != "e" or not act:
+        act = now
+    c.execute("UPDATE subs SET sub_end=?, cancelled=0, act_ts=? WHERE uid=?", (base + days * 86400, act, uid)); c.commit(); c.close()
 
 
 def subs_menu_text():
-    c = db(); rows = c.execute("SELECT uid FROM subs ORDER BY first DESC").fetchall(); c.close()
-    lines = []; cnt = {"sub": 0, "trial": 0, "expired": 0}
-    for rr in rows:
-        st, end = sub_info(rr["uid"])
+    c = db(); rows = c.execute("SELECT * FROM subs ORDER BY first DESC").fetchall(); c.close()
+    lines = []; cnt = {"sub": 0, "trial": 0, "expired": 0, "free": 0, "freeday": 0}
+    for r in rows:
+        st, end = sub_info(r["uid"])
         if st in cnt:
             cnt[st] += 1
-            c = db(); r = c.execute("SELECT * FROM subs WHERE uid=?", (rr["uid"],)).fetchone(); c.close()
-            tag = {"sub": "✅ مشترك حتى ", "trial": "🕐 تجربة حتى ", "expired": "⛔ انتهى في "}[st]
-            lines.append(sub_user_label(r) + "\n   " + tag + fmt_ts(end))
-    t = (f"👥 إدارة الاشتراكات\nمشتركين: {cnt['sub']} | تجربة: {cnt['trial']} | منتهي: {cnt['expired']}\n\n"
+        raw_st, raw_end = sub_raw(r["uid"])
+        act = sub_act_ts(r)
+        start = act or max(int(r["first"] or 0), sub_mode_ts())
+        if raw_st == "sub":
+            body = "✅ مشترك · تفعيل %s · ينتهي %s · باقي %s" % (fmt_day(start), fmt_day(raw_end), sub_left_text(raw_end))
+        elif raw_st == "trial":
+            body = "🕐 تجربة · بداية %s · تنتهي %s · باقي %s" % (fmt_day(start), fmt_day(raw_end), sub_left_text(raw_end))
+        elif raw_st == "expired":
+            body = "⛔ منتهي · %s %s · انتهى %s" % ("تفعيل" if act else "بداية", fmt_day(start), fmt_day(raw_end))
+        else:
+            body = "—"
+        if st == "freeday":
+            body += " · 🎁 يوم مجاني"
+        if st == "free":
+            body = "🆓 مجاني — مفيش اشتراك مطلوب"
+        lines.append(sub_user_label(r) + "\n   " + body)
+    if sub_mode_on():
+        head = f"مشتركين: {cnt['sub']} | تجربة: {cnt['trial']} | منتهي: {cnt['expired']}"
+        if cnt["freeday"]:
+            head += f" | يوم مجاني: {cnt['freeday']}"
+    else:
+        head = f"🆓 نظام الاشتراك متوقف — البوت مجاني للكل ({cnt['free']} مستخدم)"
+    t = ("👥 إدارة الاشتراكات\n" + head + "\n\n"
          + ("\n".join(lines[:30]) if lines else "مفيش مستخدمين لسه."))
     if len(lines) > 30:
         t += f"\n... و{len(lines) - 30} كمان"
@@ -587,13 +796,23 @@ def show(chat, mid, key):
              f"محظورين: {ng} | مكتومين: {nm}")
         fch = gget("forced_ch")
         t += "\nالاشتراك الإجباري: " + (fch if fch else "مقفول")
-        kb = [[btn("🔒 قفل البوت" if op else "🟢 فتح البوت", "g:open", "danger" if op else "success")],
+        sm = sub_mode_on()
+        t += "\nنظام الاشتراك: " + ("مفعّل 💳 (تجربة 24 ساعة وبعدها اشتراك)" if sm else "متوقف 🆓 (البوت مجاني للكل)")
+        t += "\nالأيام المجانية: " + ("مفعّلة 🎁" if fd_enabled() else "متوقفة") + (" — النهاردة يوم مجاني 🎉" if is_free_day() else "")
+        kb = [[btn("💳 نظام الاشتراك: مفعّل" if sm else "🆓 نظام الاشتراك: متوقف", "g:submode", "success" if sm else "danger")],
+              [btn("🔒 قفل البوت" if op else "🟢 فتح البوت", "g:open", "danger" if op else "success")],
               [btn("📌 الاشتراك الإجباري", "g:forced", "primary"), btn("👥 إدارة الاشتراكات", "gs:menu", "primary")],
+              [btn("🎁 الأيام المجانية", "g:freedays", "primary")],
               [btn("🛠 إيقاف الصيانة" if mt else "🛠 تشغيل الصيانة", "g:maint", "danger" if not mt else "success"),
                btn("✏️ رسالة الصيانة", "set:maint", "primary")],
               [btn("⛔ حظر / فك حظر", "m:gbans", "danger"), btn("🔇 كتم / فك كتم", "m:gmutes", "primary")],
               [btn("🔄 تحديث", "m:admin", "success")]]
         return edit(chat, mid, t, kb + BACK)
+    if key == "freedays":
+        if OWN() != ADMIN_ID:
+            return edit(chat, mid, "⛔ مش مسموحلك.", BACK)
+        t, kb = freedays_view()
+        return edit(chat, mid, t, kb)
     if key in ("gforced", "forced"):
         ch = gget("forced_ch")
         if OWN() != ADMIN_ID:
@@ -604,7 +823,22 @@ def show(chat, mid, key):
             kb.append([btn("❌ إلغاء الاشتراك الإجباري", "g:fclr", "danger")])
         return edit(chat, mid, t, kb + [[btn("↩️ لوحة الأدمن", "m:admin", "primary")]])
     if key == "sub":
-        return edit(chat, mid, "💎 الاشتراك\nالبوت مجاني ومفيش اشتراك.", BACK)
+        if not sub_mode_on():
+            return edit(chat, mid, "💎 الاشتراك\nالبوت مجاني دلوقتي: مفيش تجربة ولا صلاحية بتنتهي، استخدمه براحتك.", BACK)
+        st, end = sub_info(OWN())
+        if st == "freeday":
+            return edit(chat, mid, "💎 الاشتراك\nالنهاردة يوم مجاني 🎁 — استخدم البوت عادي، ومفيش خصم من التجربة ولا من الاشتراك.", BACK)
+        if st == "admin":
+            body = "إنت الأدمن، مفيش اشتراك عليك."
+        elif st == "sub":
+            body = "اشتراكك شغال - باقي %d يوم (ينتهي %s)." % (max(1, -(-int(end - time.time()) // 86400)), fmt_ts(end))
+        elif st == "trial":
+            body = "تجربة مجانية - باقي %d ساعة (تنتهي %s)." % (max(1, -(-int(end - time.time()) // 3600)), fmt_ts(end))
+        elif st == "expired":
+            body = "اشتراكك انتهى. تواصل مع صاحب البوت لتجديده."
+        else:
+            body = "مفيش اشتراك مسجل عليك."
+        return edit(chat, mid, "💎 الاشتراك\n" + body + "\n\nللتجديد تواصل مع صاحب البوت.", BACK)
     if key == "games":
         kb = [[btn(e, "dice:" + e) for e in ("🎲", "🎯", "🏀")], [btn(e, "dice:" + e) for e in ("⚽", "🎳", "🎰")]]
         return edit(chat, mid, "🎮 الألعاب\nاختار لعبة وهتتبعتلك هنا. العملاء يقدروا يكتبوا /game:", kb + BACK)
@@ -681,12 +915,34 @@ def handle_callback(cb):
             if p[1] == "a":
                 apply_sub(tu, p[3], int(p[4]))
             elif p[1] == "x":
-                c = db(); c.execute("UPDATE subs SET sub_end=0, cancelled=1 WHERE uid=?", (tu,)); c.commit(); c.close()
+                c = db(); c.execute("UPDATE subs SET sub_end=?, cancelled=1 WHERE uid=?", (int(time.time()), tu)); c.commit(); c.close()
             else:
                 set_state(uid, "gs:days:%d:%s" % (tu, p[3]))
                 return edit(chat, mid, "ابعت عدد الأيام (رقم من 1 لـ 3650):", [[btn("↩️ إدارة الاشتراكات", "gs:menu", "primary")]])
             t, kb = sub_card(tu)
             return edit(chat, mid, "✅ تم.\n\n" + t, kb)
+        return
+    if d.startswith("fd:"):
+        if uid != ADMIN_ID:
+            return
+        p = d.split(":")
+        if p[1] == "t":
+            wd = int(p[2]); days = fd_days_list()
+            days = [x for x in days if x != wd] if wd in days else sorted(set(days + [wd]))
+            gput("fd_days", json.dumps(sorted(set(days))))
+            return show(chat, mid, "freedays")
+        if p[1] == "on":
+            gput("fd_on", "0" if fd_enabled() else "1"); return show(chat, mid, "freedays")
+        if p[1] == "clear":
+            gput("fd_days", "[]"); gput("fd_ranges", "[]"); return show(chat, mid, "freedays")
+        if p[1] == "add":
+            set_state(uid, "fd:add")
+            return edit(chat, mid, "ابعت التاريخ بالشكل:\n2026-12-05\nأو مدى بالشكل:\n2026-12-05 2026-12-08", [[btn("↩️ الأيام المجانية", "m:freedays", "primary")]])
+        if p[1] == "del":
+            i = int(p[2]); rngs = fd_ranges_list()
+            if 0 <= i < len(rngs):
+                rngs.pop(i); gput("fd_ranges", json.dumps(rngs))
+            return show(chat, mid, "freedays")
         return
     if "forced" in d and d not in ("g:forced", "set:gforced", "m:forced"):
         return
@@ -694,7 +950,7 @@ def handle_callback(cb):
         if uid == ADMIN_ID:
             gput("forced_ch", ""); _FCACHE.clear(); return show(chat, mid, "gforced")
         return
-    if any(x in d for x in ("gbans", "gmutes", "g:open", "g:maint", "set:maint", "m:admin", "g:forced", "set:gforced")):
+    if any(x in d for x in ("gbans", "gmutes", "g:open", "g:maint", "set:maint", "m:admin", "g:forced", "set:gforced", "g:submode", "g:freedays")):
         if uid != ADMIN_ID:
             return
         if "gbans" in d or "gmutes" in d:
@@ -702,7 +958,15 @@ def handle_callback(cb):
         if d == "g:open":
             gput("open", "0" if gget("open", "1") == "1" else "1"); return show(chat, mid, "admin")
         if d == "g:maint":
-            gput("maint", "0" if gget("maint") == "1" else "1"); return show(chat, mid, "admin")
+            gput("maint", "0" if gget("maint", "1") == "1" else "1"); return show(chat, mid, "admin")
+        if d == "g:freedays":
+            return show(chat, mid, "freedays")
+        if d == "g:submode":
+            if sub_mode_on():
+                gput("sub_mode", "0")
+            else:
+                gput("sub_mode", "1"); gput("sub_mode_ts", int(time.time()))
+            return show(chat, mid, "admin")
         if d == "g:forced":
             return show(chat, mid, "gforced")
         if d == "set:gforced":
@@ -820,6 +1084,24 @@ def handle_admin_text(m):
             tu = int(p[2]); apply_sub(tu, p[3], int(tx)); set_state(uid, None)
             t, kb = sub_card(tu); send(uid, "✅ تم.\n\n" + t, kb); return True
         set_state(uid, None); return True
+    if st == "fd:add":
+        if uid != ADMIN_ID:
+            set_state(uid, None); return True
+        parts = text.split()
+        try:
+            a = datetime.date.fromisoformat(parts[0])
+            b = datetime.date.fromisoformat(parts[1]) if len(parts) > 1 else a
+            if b < a:
+                a, b = b, a
+            rngs = fd_ranges_list()
+            item = [a.isoformat(), b.isoformat()]
+            if item not in rngs:
+                rngs.append(item); gput("fd_ranges", json.dumps(rngs))
+            set_state(uid, None)
+            send(uid, "✅ اتضاف: " + (a.isoformat() if a == b else a.isoformat() + " → " + b.isoformat()))
+            t, kb = freedays_view(); send(uid, t, kb); return True
+        except Exception:
+            send(uid, "الشكل غلط. مثال:\n2026-12-05\nأو\n2026-12-05 2026-12-08"); return True
     if st in ("add:gbans", "add:gmutes", "set:maint"):
         if uid != ADMIN_ID:
             set_state(uid, None); return True
@@ -1073,6 +1355,7 @@ def jobs():
     while True:
         try:
             now = int(time.time())
+            fd_settle()
             c = db()
             for r in c.execute("SELECT id,owner,text FROM sched WHERE done=0 AND at<=?", (now,)).fetchall():
                 c.execute("UPDATE sched SET done=1 WHERE id=?", (r["id"],))
@@ -1096,6 +1379,7 @@ def jobs():
 def main():
     global BOT_USERNAME
     init()
+    fd_settle()
     api("deleteWebhook")
     BOT_USERNAME = api("getMe").get("result", {}).get("username", "")
     api("setMyCommands", commands=[{"command": "start", "description": "ابدأ"}, {"command": "id", "description": "رقم الـ ID"}])
