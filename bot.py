@@ -705,7 +705,12 @@ def show_list(chat, mid, key):
         t += "المحظور البوت مبيرد عليه خالص، وبيتطرد من الجروبات اللي البوت أدمن فيها.\n\n"
     if kind == "cmd":
         pass
-    t += "\n".join(("• " + r["k"] + ((" ← " + r["v"][:40]) if has_v else "")) for r in rows) or "لا يوجد بعد."
+    def _lbl(r):
+        if kind in ("muted", "userban", "gmute", "gban"):
+            nm = uname_soft(OWN() if kind in ("muted", "userban") else 0, r["k"])
+            return r["k"] + ((" — " + nm) if nm else "")
+        return r["k"] + ((" ← " + r["v"][:40]) if has_v else "")
+    t += "\n".join("• " + _lbl(r) for r in rows) or "لا يوجد بعد."
     kb = [[btn("➕ إضافة", "add:" + key, "success")]]
     if key == "muted":
         kb.append([btn("⛔ المحظورين", "m:bans", "danger")])
@@ -881,6 +886,15 @@ def bump_warn(owner, uid):
     return n
 
 
+def uname_soft(owner, uid):
+    try:
+        iu = int(uid)
+    except Exception:
+        return ""
+    c = db(); r = c.execute("SELECT name FROM users WHERE owner=? AND id=?", (owner, iu)).fetchone(); c.close()
+    return (r["name"] if r and r["name"] else "")
+
+
 def uname_of(owner, uid, fallback=""):
     c = db(); r = c.execute("SELECT name FROM users WHERE owner=? AND id=?", (owner, uid)).fetchone(); c.close()
     return (r["name"] if r and r["name"] else "") or (fallback or "") or str(uid)
@@ -899,6 +913,11 @@ def notify_violation(owner, u, uid, reason, text, place):
     u = u or {}
     name = u.get("first_name", "") or ""
     un = u.get("username") or ""
+    try:
+        c = db(); c.execute("INSERT OR IGNORE INTO users VALUES(?,?,?,?,?,0)", (owner, uid, name, un, int(time.time())))
+        c.commit(); c.close()
+    except Exception:
+        pass
     body = ("🚫 كلمة ممنوعة\nالسبب: " + reason +
             "\nالاسم: " + (name or "غير معروف") +
             "\nاليوزر: " + (("@" + un) if un else "مفيش يوزر") +
@@ -1742,7 +1761,7 @@ def handle_message(m):
             return
         owner = g["owner"]; CTX.owner = owner
         if uid == owner:
-            if text.strip() in ("كتم", "اكتم"):
+            if text.strip() in ("كتم", "اكتم", "كتمه", "اكتمه"):
                 rep_ = m.get("reply_to_message") or {}
                 tgt = (rep_.get("from") or {}).get("id")
                 if not tgt:
@@ -1852,7 +1871,8 @@ def handle_business_message(m, edited=False):
     if uid == owner:
         c.execute("REPLACE INTO bmsgs VALUES(?,?,?,?,?,?)", (bc, chat, m["message_id"], 0, text, int(time.time())))
         c.commit(); c.close()
-        if text.strip() in ("كتم", "اكتم"):
+        if text.strip() in ("كتم", "اكتم", "كتمه", "اكتمه"):
+            print("[biz] mute command from the owner", flush=True)
             mute_add(owner, chat)
             api("deleteBusinessMessages", business_connection_id=bc, message_ids=[m["message_id"]])
             send(owner, "✅ تم كتم " + uname_of(owner, chat) + " (" + str(chat) + ")")
