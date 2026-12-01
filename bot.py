@@ -1201,6 +1201,8 @@ PROMPTS = {
     "sched": "ابعت السطر الأول بالتاريخ والوقت بتوقيت القاهرة بالشكل ده: 2026-12-01 18:30\nوتحته في سطر جديد نص الرسالة:",
     "auto": "ابعت 3 سطور:\n1) يوزر/ID الجروب أو القناة بتاعتك\n2) الفاصل بالدقايق (60 أو أكتر)\n3) نص الإعلان (ممكن يكمل على أكتر من سطر)",
 }
+PROMPTS["bc:all"] = PROMPTS["bc"]
+PROMPTS["bc:cust"] = PROMPTS["bc"]
 
 
 def handle_callback(cb):
@@ -1356,7 +1358,10 @@ def handle_callback(cb):
         c = db(); c.execute("DELETE FROM items WHERE id=? AND owner=?", (int(i), OWN())); c.commit(); c.close()
         return show_list(chat, mid, key)
     if d.startswith("set:"):
-        k = d[4:]; set_state(uid, "set:" + k); return edit(chat, mid, PROMPTS[k], BACK)
+        k = d[4:]
+        if k not in PROMPTS:
+            return
+        set_state(uid, "set:" + k); return edit(chat, mid, PROMPTS[k], BACK)
     if d.startswith("mt:"):
         k = d[3:]; put(k, "0" if flag(k) else "1"); return edit(chat, mid, "🎞 إدارة الميديا", media_kb())
     if d.startswith("delsch:"):
