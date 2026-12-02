@@ -30,7 +30,7 @@ try:
     TZ = ZoneInfo("Africa/Cairo")
 except Exception:
     TZ = datetime.timezone(datetime.timedelta(hours=2))
-ICON = " 🔈"
+ICON = " 📢"
 BOT_DESC = ("🔥 بوت أعمال لإدارة عملائك بسهولة — رسالة ترحيب، ردود تلقائية، كلمات ممنوعة، "
             "وإذاعة لكل عملائك.")
 
