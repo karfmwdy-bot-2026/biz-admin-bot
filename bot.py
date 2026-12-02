@@ -395,7 +395,7 @@ def freedays_view():
 
 
 TRIAL_SEC = 24 * 3600
-EXPIRED_MSG = "⛔ انتهت فترة اشتراكك. تواصل مع صاحب البوت لتجديد الاشتراك."
+EXPIRED_MSG = "⛔ انتهت فترة اشتراكك. تواصل مع المطور %s لتجديد الاشتراك."
 
 
 def ensure_sub(uid, name="", username=""):
@@ -520,13 +520,27 @@ def sub_card(uid):
     if st == "free":
         lines.append("نظام الاشتراك متوقف — مفيش اشتراك مطلوب.")
     t = "\n".join(lines)
-    kb = [[btn("تفعيل %s" % lbl, "gs:a:%d:a:%d" % (uid, d), "success") for lbl, d in (("يوم", 1), ("7 أيام", 7), ("30 يوم", 30))],
-          [btn("تفعيل مدة مخصصة", "gs:c:%d:a" % uid, "success")],
-          [btn("تمديد %s" % lbl, "gs:a:%d:e:%d" % (uid, d), "primary") for lbl, d in (("يوم", 1), ("7 أيام", 7), ("30 يوم", 30))],
-          [btn("تمديد مدة مخصصة", "gs:c:%d:e" % uid, "primary")],
+    kb = [[btn("♻️ تجديد / تفعيل", "gs:p:%d" % uid, "success")],
+          [btn("✏️ مدة مخصصة", "gs:c:%d:e" % uid, "primary")],
           [btn("🛑 إلغاء الاشتراك", "gs:x:%d" % uid, "danger")],
           [btn("↩️ إدارة الاشتراكات", "gs:menu", "primary")]]
     return t, kb
+
+
+PERIODS = (("يوم", 1), ("أسبوع", 7), ("أسبوعين", 14), ("٣ أسابيع", 21), ("شهر", 30))
+
+
+def renew_text(uid):
+    t, _ = sub_card(uid)
+    return t + "\n\nاختار مدة التجديد:"
+
+
+def renew_kb(uid):
+    return [[btn(lbl, "gs:a:%d:e:%d" % (uid, d), "primary") for lbl, d in PERIODS[:3]],
+            [btn(lbl, "gs:a:%d:e:%d" % (uid, d), "primary") for lbl, d in PERIODS[3:]],
+            [btn("🎁 يوم مجاني", "gs:g:%d:1" % uid, "success"), btn("🎁 أسبوع مجاني", "gs:g:%d:7" % uid, "success")],
+            [btn("↩️ رجوع للمستخدم", "gs:v:%d" % uid, "primary")],
+            [btn("↩️ إدارة الاشتراكات", "gs:menu", "primary")]]
 
 
 def apply_sub(uid, mode, days):
@@ -580,12 +594,30 @@ SUPPORT_KB = [[{"text": "📩 لحل مشكلتك", "callback_data": "support"}]
 
 
 DEV_ID = 7986495906
+DEV_USER = "hb_db"
 
 
 def dev_contact():
     """Who the المطور button opens: an @username or a numeric id, changeable from the admin panel."""
     v = (gget("dev_contact") or "").strip()
     return v or str(DEV_ID)
+
+
+def dev_user():
+    """The developer's username, shown on the button so customers know who to ask about renewals."""
+    v = (gget("dev_user") or "").strip().lstrip("@")
+    return v or DEV_USER
+
+
+def dev_ref():
+    """How the developer is named to a customer: @username, else the id."""
+    u = dev_user()
+    return ("@" + u) if u else dev_contact()
+
+
+def dev_label():
+    u = dev_user()
+    return "💬 المطور" + ((" @" + u) if u else "")
 
 
 def dev_link():
@@ -603,7 +635,7 @@ def support_quota(uid):
 def support_start(chat, mid=None):
     t = ("📩 لحل مشكلتك\nاكتب مشكلتك في رسالة واحدة وهتوصل للمطور.\n"
          "الحد: %d رسائل في الساعة." % SUPPORT_LIMIT)
-    kb = [[{"text": "💬 المطور", "url": dev_link()}],
+    kb = [[{"text": dev_label(), "url": dev_link()}],
           [btn("⬅️ رجوع", "home", "primary")]]
     if mid:
         return edit(chat, mid, t, kb)
@@ -691,7 +723,7 @@ def closed_msg(uid):
     if gget("open", "1") != "1":
         return "🔒 البوت مقفول حالياً."
     if sub_info(uid)[0] == "expired":
-        return EXPIRED_MSG
+        return EXPIRED_MSG % dev_ref()
     return None
 
 
@@ -1117,7 +1149,7 @@ def forced_prompt(uid, chat=None, bc=None):
     target = chat or uid
     if state == "error":
         forced_warn_admin(detail)
-        send(target, "مش قادر أتأكد من اشتراكك في القناة دلوقتي.\nجرّب تاني بعد شوية أو كلّم صاحب البوت.", None, bc)
+        send(target, "مش قادر أتأكد من اشتراكك في القناة دلوقتي.\nجرّب تاني بعد شوية أو كلّم المطور " + dev_ref() + ".", None, bc)
         return True
     send(target, "يجب الاشتراك في القناة أولًا.", forced_kb(), bc)
     return True
@@ -1310,9 +1342,12 @@ def show(chat, mid, key):
         if OWN() != ADMIN_ID:
             return edit(chat, mid, "⛔ مش مسموحلك.", BACK)
         t = ("👨‍💻 جهة اتصال المطور\n\n"
-             "زرار \"💬 المطور\" في شاشة المشاكل بيفتح الشات مع: " + dev_contact() +
-             "\nاللينك المستخدم: " + dev_link())
+             "زرار المشاكل شكله: " + dev_label() +
+             "\nبيفتح الشات مع: " + dev_contact() +
+             "\nاللينك المستخدم: " + dev_link() +
+             "\nاليوزر في الزرار: " + ("@" + dev_user() if dev_user() else "غير محدد"))
         return edit(chat, mid, t, [[btn("✏️ تغيير جهة الاتصال", "set:dev", "primary")],
+                                   [btn("✏️ تغيير يوزر المطور", "set:devuser", "primary")],
                                    [btn("↩️ لوحة الأدمن", "m:admin", "primary")]])
     if key == "link":
         if OWN() != ADMIN_ID:
@@ -1361,10 +1396,10 @@ def show(chat, mid, key):
         elif st == "trial":
             body = "تجربة مجانية - باقي %d ساعة (تنتهي %s)." % (max(1, -(-int(end - time.time()) // 3600)), fmt_ts(end))
         elif st == "expired":
-            body = "اشتراكك انتهى. تواصل مع صاحب البوت لتجديده."
+            body = "اشتراكك انتهى. تواصل مع المطور " + dev_ref() + " لتجديده."
         else:
             body = "مفيش اشتراك مسجل عليك."
-        return edit(chat, mid, "💎 الاشتراك\n" + body + "\n\nللتجديد تواصل مع صاحب البوت.", BACK)
+        return edit(chat, mid, "💎 الاشتراك\n" + body + "\n\nللتجديد تواصل مع المطور " + dev_ref() + ".", BACK)
     if key == "games":
         kb = [[btn(e, "dice:" + e) for e in ("🎲", "🎯", "🏀")], [btn(e, "dice:" + e) for e in ("⚽", "🎳", "🎰")]]
         return edit(chat, mid, "🎮 الألعاب\nاختار لعبة وهتتبعتلك هنا. العملاء يقدروا يكتبوا /game:", kb + BACK)
@@ -1405,6 +1440,8 @@ PROMPTS = {
     "sched": "ابعت السطر الأول بالتاريخ والوقت بتوقيت القاهرة بالشكل ده: 2026-12-01 18:30\nوتحته في سطر جديد نص الرسالة:",
     "auto": "ابعت 3 سطور:\n1) يوزر/ID الجروب أو القناة بتاعتك\n2) الفاصل بالدقايق (60 أو أكتر)\n3) نص الإعلان (ممكن يكمل على أكتر من سطر)",
 }
+PROMPTS["devuser"] = ("ابعت يوزر المطور من غير @ (اللي هيظهر على الزر للعملاء):\n"
+                       "مثال: hb_db\n\nولو عايز ترجع لـ " + "@" + DEV_USER + " اكتب: -")
 PROMPTS["bc:all"] = PROMPTS["bc"]
 PROMPTS["bc:cust"] = PROMPTS["bc"]
 
@@ -1437,7 +1474,7 @@ def handle_callback(cb):
             return send(uid, "✅ تم الاشتراك بنجاح.", [[btn("فتح القائمة", "st", "primary")]])
         if state == "error":
             forced_warn_admin(detail)
-            return send(uid, "مش قادر أتأكد من اشتراكك دلوقتي.\nجرّب تاني بعد شوية أو كلّم صاحب البوت.")
+            return send(uid, "مش قادر أتأكد من اشتراكك دلوقتي.\nجرّب تاني بعد شوية أو كلّم المطور " + dev_ref() + ".")
         return send(uid, "لسه مشتركش في القناة.", forced_kb())
     if cb.get("data") == "st":
         return start_flow(uid, cb.get("from") or {})
@@ -1469,6 +1506,24 @@ def handle_callback(cb):
             return edit(chat, mid, subs_menu_text(), [[btn("🔎 بحث بالـ ID أو اليوزر", "gs:find", "primary")]] + back)
         if p[1] == "find":
             set_state(uid, "gs:find"); return edit(chat, mid, "ابعت الـ ID أو اليوزر (مثال @name) بتاع المستخدم:", [[btn("↩️ إدارة الاشتراكات", "gs:menu", "primary")]])
+        if p[1] == "p":
+            tu = int(p[2])
+            if not find_sub_user(str(tu)):
+                return edit(chat, mid, "المستخدم مش موجود.", back)
+            return edit(chat, mid, renew_text(tu), renew_kb(tu))
+        if p[1] == "v":
+            tu = int(p[2])
+            if not find_sub_user(str(tu)):
+                return edit(chat, mid, "المستخدم مش موجود.", back)
+            t, kb = sub_card(tu)
+            return edit(chat, mid, t, kb)
+        if p[1] == "g":
+            tu = int(p[2]); d = int(p[3])
+            if not find_sub_user(str(tu)):
+                return edit(chat, mid, "المستخدم مش موجود.", back)
+            apply_sub(tu, "e", d)
+            lbl = "يوم" if d == 1 else "أسبوع"
+            return edit(chat, mid, "🎁 اتدّاه %s مجاني.\n\n" % lbl + renew_text(tu), renew_kb(tu))
         if p[1] in ("a", "c", "x"):
             tu = int(p[2])
             if not find_sub_user(str(tu)):
@@ -1480,8 +1535,7 @@ def handle_callback(cb):
             else:
                 set_state(uid, "gs:days:%d:%s" % (tu, p[3]))
                 return edit(chat, mid, "ابعت عدد الأيام (رقم من 1 لـ 3650):", [[btn("↩️ إدارة الاشتراكات", "gs:menu", "primary")]])
-            t, kb = sub_card(tu)
-            return edit(chat, mid, "✅ تم.\n\n" + t, kb)
+            return edit(chat, mid, "✅ تم.\n\n" + renew_text(tu), renew_kb(tu))
         return
     if d.startswith("fd:"):
         if uid != ADMIN_ID:
@@ -1663,6 +1717,23 @@ def handle_admin_text(m):
     st = get_state(uid)
     if not st:
         return False
+    if st == "set:devuser":
+        if uid != ADMIN_ID:
+            set_state(uid, None); return True
+        v = text.strip()
+        if v == "-":
+            gput("dev_user", "")
+            set_state(uid, None)
+            send(uid, "✅ تم الحفظ.\nالزر هيبقى: " + dev_label())
+            home(uid); return True
+        v = v.lstrip("@").strip()
+        if 5 <= len(v) <= 32 and all(c.isascii() and (c.isalnum() or c == "_") for c in v):
+            gput("dev_user", v)
+            set_state(uid, None)
+            send(uid, "✅ تم الحفظ.\nالزر هيبقى: " + dev_label())
+            home(uid); return True
+        send(uid, "اليوزر غلط. ابعته من غير @ بحروف إنجليزي وأرقام و _ بس (5 لـ 32 حرف).")
+        return True
     if st == "set:dev":
         if uid != ADMIN_ID:
             set_state(uid, None); return True
@@ -1727,13 +1798,13 @@ def handle_admin_text(m):
             r = find_sub_user(text)
             if not r:
                 send(uid, "مش لاقي المستخدم ده. لازم يكون فتح البوت وبعت /start الأول. جرب ID أو يوزر تاني:"); return True
-            set_state(uid, None); t, kb = sub_card(r["uid"]); send(uid, t, kb); return True
+            set_state(uid, None); send(uid, renew_text(r["uid"]), renew_kb(r["uid"])); return True
         if p[1] == "days":
             tx = text.strip()
             if not (tx.isdigit() and 1 <= int(tx) <= 3650):
                 send(uid, "ابعت رقم صحيح من 1 لـ 3650:"); return True
             tu = int(p[2]); apply_sub(tu, p[3], int(tx)); set_state(uid, None)
-            t, kb = sub_card(tu); send(uid, "✅ تم.\n\n" + t, kb); return True
+            send(uid, "✅ تم.\n\n" + renew_text(tu), renew_kb(tu)); return True
         set_state(uid, None); return True
     if st.startswith("rp:"):
         if uid != ADMIN_ID:
