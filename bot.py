@@ -1,4 +1,4 @@
-import os, json, time, ast, operator, sqlite3, threading, datetime, base64, requests
+import os, json, re, time, ast, operator, sqlite3, threading, datetime, base64, requests
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 def _id_list(raw):
@@ -170,6 +170,7 @@ MENU = [
     [("toggle", "التعطيل والتفعيل", "danger"), ("forced", "الإشتراك الإجباري", "primary")],
     [("banned", "الكلمات الممنوعة", "primary"), ("replies", "إدارة الردود", "primary")],
     [("calc", "الآلة الحاسبة", "primary"), ("cmds", "تخصيص الأوامر", "primary")],
+    [("cur", "تحويل العملات", "primary")],
     [("media", "إدارة الميديا", "primary"), ("welcome", "رسالة الترحيب", "primary")],
     [("watch", "رصد الحذف والتعديل", "danger"), ("codes", "أكواد التحويل", "primary")],
     [("rates", "أسعار العملات", "primary"), ("methods", "طرق التحويل", "primary")],
@@ -859,6 +860,191 @@ def rates_text():
         return "تعذر جلب الأسعار دلوقتي، جرب بعد شوية."
 
 
+# ---------------- currency conversion ----------------
+CUR_TTL = 12 * 60
+CUR_SPREAD = 1.0          # جنيه بين سعر الشراء وسعر البيع
+CUR_ORDER = ["EGP", "USD", "EUR", "SAR", "AED", "TON", "ETH", "BTC"]
+CUR_NAME = {"EGP": "جنيه", "USD": "دولار", "EUR": "يورو", "SAR": "ريال سعودي",
+            "AED": "درهم إماراتي", "TON": "TON", "ETH": "ETH", "BTC": "BTC"}
+CUR_ALIASES = {
+    "EGP": ["egp", "جنيه", "جنية", "جنيهات", "جنيه مصري", "ج.م", "جم", "مصري"],
+    "USD": ["usd", "usdt", "دولار", "دولارات", "دولار امريكي", "$"],
+    "EUR": ["eur", "يورو", "€"],
+    "SAR": ["sar", "ريال", "ريال سعودي", "ريال سعودى"],
+    "AED": ["aed", "درهم", "دراهم", "درهم اماراتي"],
+    "TON": ["ton", "تون", "تونكوين", "toncoin"],
+    "ETH": ["eth", "ايثيريوم", "ايثريوم", "ethereum"],
+    "BTC": ["btc", "بيتكوين", "بتكوين", "bitcoin"],
+}
+CUR_FAIL = "مش قادر أجيب أسعار العملات دلوقتي. جرّب تاني بعد شوية."
+
+
+def _ar_norm(t):
+    t = (t or "").lower()
+    for a, b in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ى", "ي"), ("ة", "ه"), ("ـ", "")):
+        t = t.replace(a, b)
+    return t
+
+
+CUR_LOOKUP = {}
+for _c in CUR_ALIASES:
+    for _a in CUR_ALIASES[_c]:
+        CUR_LOOKUP[_ar_norm(_a)] = _c
+
+
+def _cur_alias_at(s, tail=False):
+    """(code, label) for a currency word at the start of s, or at its end when tail=True."""
+    toks = [x.strip(".,!?؟،:;\"'()[]{}") for x in _ar_norm(s).split()]
+    toks = [x for x in toks if x]
+    if tail:
+        toks = toks[::-1]
+    for i in range(min(2, len(toks))):
+        cand = [toks[i]]
+        if i + 1 < len(toks):
+            cand.append(toks[i] + " " + toks[i + 1])
+        for w in cand:
+            c = CUR_LOOKUP.get(w)
+            if c:
+                label = w.upper() if w.isascii() else CUR_NAME[c]
+                return c, label
+    return None
+
+
+def cur_parse(text):
+    """(amount, code, label) out of free text like "1 دولار" or "2 ton", or None."""
+    if not text or len(text) > 80:
+        return None
+    t = _ar_norm(text)
+    for m in re.finditer(r"\d+(?:[.,]\d+)?", t):
+        try:
+            amt = float(m.group(0).replace(",", "."))
+        except Exception:
+            continue
+        if amt <= 0:
+            continue
+        hit = (_cur_alias_at(t[m.end():m.end() + 30])
+               or _cur_alias_at(t[max(0, m.start() - 30):m.start()], tail=True))
+        if hit:
+            return amt, hit[0], hit[1]
+    return None
+
+
+def cur_rates():
+    """Units per 1 USD, cached for CUR_TTL. (rates, ts) or (None, 0)."""
+    now = int(time.time())
+    try:
+        cached = json.loads(gget("cur_cache", "{}") or "{}")
+    except Exception:
+        cached = {}
+    if cached.get("rates") and now - int(cached.get("ts") or 0) < CUR_TTL:
+        return cached["rates"], int(cached["ts"])
+    rates = {}
+    try:
+        j = requests.get("https://api.coinbase.com/v2/exchange-rates?currency=USD", timeout=12).json()
+        src = (j.get("data") or {}).get("rates") or {}
+        for c in CUR_ORDER:
+            if src.get(c):
+                rates[c] = float(src[c])
+    except Exception as e:
+        print("rates coinbase error", repr(e), flush=True)
+    if not rates.get("EGP"):
+        try:
+            f = requests.get("https://open.er-api.com/v6/latest/USD", timeout=12).json().get("rates") or {}
+            for c in ("EGP", "EUR", "SAR", "AED"):
+                if f.get(c) and c not in rates:
+                    rates[c] = float(f[c])
+        except Exception as e:
+            print("rates fiat error", repr(e), flush=True)
+    if not rates.get("TON") or not rates.get("BTC") or not rates.get("ETH"):
+        try:
+            g = requests.get("https://api.coingecko.com/api/v3/simple/price"
+                             "?ids=the-open-network,ethereum,bitcoin&vs_currencies=usd", timeout=12).json()
+            for k, v in (("TON", "the-open-network"), ("ETH", "ethereum"), ("BTC", "bitcoin")):
+                usd = (g.get(v) or {}).get("usd")
+                if usd and k not in rates:
+                    rates[k] = 1.0 / float(usd)
+        except Exception as e:
+            print("rates crypto error", repr(e), flush=True)
+    if len([c for c in CUR_ORDER if rates.get(c)]) < 3:
+        return None, 0
+    gput("cur_cache", json.dumps({"ts": now, "rates": rates}))
+    return rates, now
+
+
+def _cur_fmt(v, code):
+    if code in ("BTC", "ETH"):
+        s = ("%.8f" % v).rstrip("0").rstrip(".")
+        return s or "0"
+    if v >= 1000:
+        return "{:,.2f}".format(v)
+    if v < 0.01:
+        return ("%.6f" % v).rstrip("0").rstrip(".")
+    if v < 1:
+        return ("%.4f" % v).rstrip("0").rstrip(".")
+    return "{:,.2f}".format(v)
+
+
+def cur_msgs(amount, code, label=None):
+    """The conversion as short messages: the amount, the EGP buy/sale, then each other currency."""
+    rates, ts = cur_rates()
+    if not rates or code not in rates:
+        return None
+    usd = amount / rates[code]
+    out = ["%g %s" % (amount, label or code)]
+    if code != "EGP":
+        mid = usd * rates["EGP"]
+        out.append("For Buy = %.2f EGP\nFor sale = %.2f EGP" % (mid - CUR_SPREAD / 2.0, mid + CUR_SPREAD / 2.0))
+    for c in CUR_ORDER:
+        if c == code or c == "EGP" or c not in rates:
+            continue
+        out.append(_cur_fmt(usd * rates[c], c) + " " + c)
+    return out
+
+
+def cur_reply(text):
+    """Conversion messages for free text, None when the message is not an amount + currency."""
+    p = cur_parse(text)
+    if not p:
+        return None
+    return cur_msgs(*p) or [CUR_FAIL]
+
+
+def send_curmsgs(to, msgs, bc=None):
+    for m_ in msgs:
+        send(to, m_, bc=bc)
+
+
+def handle_inline(q):
+    text = q.get("query") or ""
+    p = cur_parse(text)
+    if not p:
+        api("answerInlineQuery", inline_query_id=q["id"], results=[], cache_time=5,
+            switch_pm_text="اكتب مبلغ وعملة، مثال: 1 دولار", switch_pm_parameter="cur")
+        return
+    msgs = cur_msgs(*p)
+    if not msgs:
+        api("answerInlineQuery", inline_query_id=q["id"], cache_time=10,
+            results=[{"type": "article", "id": "cur", "title": CUR_FAIL,
+                      "description": "الأسعار مش متاحة دلوقتي",
+                      "input_message_content": {"message_text": CUR_FAIL}}])
+        return
+    body = "\n".join(msgs)
+    api("answerInlineQuery", inline_query_id=q["id"], cache_time=60,
+        results=[{"type": "article", "id": "cur", "title": msgs[0] + " = " + msgs[1].splitlines()[0].replace("For Buy = ", ""),
+                  "description": "اضغط لإرسال التحويل",
+                  "input_message_content": {"message_text": body}}])
+
+
+def handle_channel_post(m):
+    text = m.get("text") or m.get("caption") or ""
+    chat = m.get("chat") or {}
+    if not text or not chat.get("id"):
+        return
+    msgs = cur_reply(text)
+    if msgs:
+        send_curmsgs(chat["id"], msgs)
+
+
 def customers():
     c = db(); r = [x["id"] for x in c.execute("SELECT id FROM users WHERE owner=? AND blocked=0", (OWN(),))]; c.close()
     return r
@@ -960,6 +1146,10 @@ def customer_cmds(uid, text, bc=None, chat=None):
                     p["business_connection_id"] = bc
                 api("sendSticker", **p)
             return True
+    conv = cur_reply(text)
+    if conv:
+        send_curmsgs(to, conv, bc=bc)
+        return True
     return False
 
 
@@ -1287,6 +1477,9 @@ def show(chat, mid, key):
         return edit(chat, mid, t, BACK)
     if key == "rates":
         return edit(chat, mid, rates_text(), BACK)
+    if key == "cur":
+        set_state(OWN(), "cur:amt")
+        return edit(chat, mid, "💱 تحويل العملات\n\nابعت المبلغ والعملة، مثال:\n1 دولار\n500 جنيه\n2 ton", BACK)
     if key == "bc":
         n_c = len(customers())
         n_a = len(all_users(OWN()))
@@ -1745,6 +1938,16 @@ def handle_admin_text(m):
     st = get_state(uid)
     if not st:
         return False
+    if st == "cur:amt":
+        p = cur_parse(text)
+        if not p:
+            send(uid, "مش فاهم المبلغ. اكتب مثلًا: 1 دولار أو 500 جنيه أو 2 ton")
+            return True
+        set_state(uid, None)
+        msgs = cur_msgs(*p)
+        send_curmsgs(uid, msgs) if msgs else send(uid, CUR_FAIL)
+        home(uid)
+        return True
     if st == "set:devuser":
         if not is_admin(uid):
             set_state(uid, None); return True
@@ -2084,6 +2287,9 @@ def handle_message(m):
             if not is_muted(uid):
                 send(chat["id"], f"⚠️ {u.get('first_name','')} الرسالة اتحذفت لأنها مخالفة. لو اتكررت هيتكتم.")
                 notify_violation(owner, u, uid, violation(m, text) or "مخالفة", text, "الجروب")
+        conv = cur_reply(text)
+        if conv:
+            send_curmsgs(chat["id"], conv)
         return
     if chat["type"] != "private" or not uid:
         return
@@ -2132,6 +2338,9 @@ def handle_message(m):
     cmf = closed_msg(uid)
     if cmf:
         return send(uid, cmf, SUPPORT_KB)
+    conv = cur_reply(text)
+    if conv:
+        return send_curmsgs(uid, conv)
     if is_admin(uid):
         return send(uid, "اضغط /start عشان تفتح لوحة التحكم.")
     CTX.owner = uid
@@ -2293,7 +2502,8 @@ def main():
     threading.Thread(target=jobs, daemon=True).start()
     offset = 0
     allowed = ["message", "callback_query", "business_connection", "business_message",
-               "edited_business_message", "deleted_business_messages"]
+               "edited_business_message", "deleted_business_messages",
+               "inline_query", "channel_post"]
     while True:
         r = api("getUpdates", offset=offset, timeout=50, allowed_updates=allowed)
         for up in r.get("result", []):
@@ -2311,6 +2521,10 @@ def main():
                     handle_business_message(up["edited_business_message"], True)
                 elif "deleted_business_messages" in up:
                     handle_deleted_business(up["deleted_business_messages"])
+                elif "inline_query" in up:
+                    handle_inline(up["inline_query"])
+                elif "channel_post" in up:
+                    handle_channel_post(up["channel_post"])
             except Exception as e:
                 print("handler error", repr(e), flush=True)
         if not r.get("ok"):
