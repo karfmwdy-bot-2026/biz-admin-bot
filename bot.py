@@ -1,7 +1,26 @@
 import os, json, time, ast, operator, sqlite3, threading, datetime, base64, requests
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "8455955053"))
+def _id_list(raw):
+    out = []
+    for x in (raw or "").replace(" ", ",").split(","):
+        x = x.strip()
+        if x.lstrip("-").isdigit():
+            out.append(int(x))
+    return out
+
+
+# More than one admin: any id in ADMIN_IDS gets the admin panel and admin screens.
+# ADMIN_IDS / ADMIN_ID in the environment override the list; ADMIN_ID is the one that gets the alerts.
+ADMIN_IDS = _id_list(os.environ.get("ADMIN_IDS")) or _id_list(os.environ.get("ADMIN_ID")) or [8455955053, 7986495906]
+ADMIN_ID = ADMIN_IDS[0]
+
+
+def is_admin(uid):
+    try:
+        return int(uid) in ADMIN_IDS
+    except Exception:
+        return False
 CTX = threading.local()
 BOT_USERNAME = ""
 API = f"https://api.telegram.org/bot{TOKEN}/"
@@ -187,10 +206,10 @@ def main_kb(viewer=None):
     kb = []
     for row in MENU:
         r = []
-        if row[0][0] == "admin" and who != ADMIN_ID:
+        if row[0][0] == "admin" and not is_admin(who):
             continue
         for key, label, st in row:
-            if key in ("forced", "toggle", "acct") and who != ADMIN_ID:
+            if key in ("forced", "toggle", "acct") and not is_admin(who):
                 continue
             t = label + ICON
             if key == "forced":
@@ -265,11 +284,11 @@ def g_has(kind, uid):
 
 
 def g_banned(uid):
-    return uid != ADMIN_ID and g_has("gban", uid)
+    return not is_admin(uid) and g_has("gban", uid)
 
 
 def g_muted(uid):
-    return uid != ADMIN_ID and g_has("gmute", uid)
+    return not is_admin(uid) and g_has("gmute", uid)
 
 
 SUB_MODE_KEY = "sub_mode"
@@ -408,7 +427,7 @@ def ensure_sub(uid, name="", username=""):
 
 def sub_raw(uid):
     """The user's own subscription state, ignoring the free-mode switch and free days."""
-    if uid == ADMIN_ID:
+    if is_admin(uid):
         return "admin", 0
     c = db(); r = c.execute("SELECT * FROM subs WHERE uid=?", (uid,)).fetchone(); c.close()
     if not r:
@@ -425,7 +444,7 @@ def sub_raw(uid):
 
 def sub_info(uid):
     """(status, end_ts). status: admin, free, freeday, none, sub, trial, expired."""
-    if uid == ADMIN_ID:
+    if is_admin(uid):
         return "admin", 0
     if not sub_mode_on():
         return "free", 0
@@ -615,6 +634,12 @@ def dev_ref():
     return ("@" + u) if u else dev_contact()
 
 
+def sub_dev_block():
+    """The developer line on the subscription screen: the stored username, then what to do."""
+    u = dev_user()
+    return (("@" + u + "\n") if u else "") + "تواصل مع المطور لتفعيل الاشتراك"
+
+
 def dev_label():
     """The customer button text. The username is stored for the panel only, never printed here."""
     return "💬 المطور"
@@ -716,7 +741,7 @@ def inbox_view():
 
 def closed_msg(uid):
     """Text shown to a non-admin panel user when the bot is closed or in maintenance, else None."""
-    if uid == ADMIN_ID:
+    if is_admin(uid):
         return None
     if gget("maint") == "1":
         return gget("maint_msg") or "🛠 البوت في صيانة دلوقتي، ارجع بعد شوية."
@@ -728,7 +753,7 @@ def closed_msg(uid):
 
 
 def g_blocked(uid):
-    return uid != ADMIN_ID and (g_banned(uid) or g_muted(uid) or closed_msg(uid) is not None)
+    return not is_admin(uid) and (g_banned(uid) or g_muted(uid) or closed_msg(uid) is not None)
 
 
 DEFAULT_WELCOME = "أهلاً بيك {name} 👋\nاكتب سؤالك أو اختار من القايمة."
@@ -849,7 +874,9 @@ def all_users(owner):
         ids.add(r["id"])
     bl = set(r["id"] for r in c.execute("SELECT id FROM users WHERE owner=? AND blocked=1", (owner,)))
     c.close()
-    ids.discard(owner); ids.discard(ADMIN_ID)
+    ids.discard(owner)
+    for _a in ADMIN_IDS:
+        ids.discard(_a)
     return sorted(ids - bl)
 
 
@@ -1122,7 +1149,7 @@ def forced_warn_admin(detail):
 def forced_check(uid):
     """('ok'|'no'|'error', detail). Errors fail closed."""
     ch = gget("forced_ch")
-    if not ch or uid == ADMIN_ID:
+    if not ch or is_admin(uid):
         return "ok", ""
     k = (ch, uid)
     if _FCACHE.get(k, 0) > time.time():
@@ -1293,7 +1320,7 @@ def show(chat, mid, key):
             kb.append([btn(f"🗑 #{r['id']}", f"delsch:{r['id']}", "danger")])
         return edit(chat, mid, t, kb + BACK)
     if key == "acct":
-        if OWN() != ADMIN_ID:
+        if not is_admin(OWN()):
             return edit(chat, mid, "⛔ مش مسموحلك.", BACK)
         me = api("getMe").get("result", {})
         c = db(); n = c.execute("SELECT COUNT(*) n FROM users WHERE owner=?", (OWN(),)).fetchone()["n"]; b = c.execute("SELECT COUNT(*) n FROM users WHERE owner=? AND blocked=1", (OWN(),)).fetchone()["n"]
@@ -1303,7 +1330,7 @@ def show(chat, mid, key):
              f"العملاء: {n}\nجدد آخر 24 ساعة: {d}\nحاجبين البوت: {b}\nالبوت: {'مفعّل' if flag('enabled','1') else 'معطّل'}")
         return edit(chat, mid, t, BACK)
     if key == "admin":
-        if OWN() != ADMIN_ID:
+        if not is_admin(OWN()):
             return edit(chat, mid, "⛔ مش مسموحلك.", BACK)
         c = db()
         no = c.execute("SELECT COUNT(*) n FROM owners").fetchone()["n"]
@@ -1339,7 +1366,7 @@ def show(chat, mid, key):
               [btn("🔄 تحديث", "m:admin", "success")]]
         return edit(chat, mid, t, kb + BACK)
     if key == "dev":
-        if OWN() != ADMIN_ID:
+        if not is_admin(OWN()):
             return edit(chat, mid, "⛔ مش مسموحلك.", BACK)
         t = ("👨‍💻 جهة اتصال المطور\n\n"
              "زرار المشاكل شكله: " + dev_label() +
@@ -1350,7 +1377,7 @@ def show(chat, mid, key):
                                    [btn("✏️ تغيير يوزر المطور", "set:devuser", "primary")],
                                    [btn("↩️ لوحة الأدمن", "m:admin", "primary")]])
     if key == "link":
-        if OWN() != ADMIN_ID:
+        if not is_admin(OWN()):
             return edit(chat, mid, "⛔ مش مسموحلك.", BACK)
         if link_has_photo() and (get("link_photo") or link_photo_bytes()):
             send_link_screen(chat)
@@ -1358,12 +1385,12 @@ def show(chat, mid, key):
         t, kb = link_view()
         return edit(chat, mid, t, kb, parse="HTML")
     if key == "freedays":
-        if OWN() != ADMIN_ID:
+        if not is_admin(OWN()):
             return edit(chat, mid, "⛔ مش مسموحلك.", BACK)
         t, kb = freedays_view()
         return edit(chat, mid, t, kb)
     if key in ("gforced", "forced"):
-        if OWN() != ADMIN_ID:
+        if not is_admin(OWN()):
             return edit(chat, mid, "⛔ مش مسموحلك.", BACK)
         ch = gget("forced_ch")
         t = "📌 الاشتراك الإجباري (لكل مستخدمي البوت)\nالقناة الحالية: " + (ch or "غير محددة")
@@ -1399,7 +1426,7 @@ def show(chat, mid, key):
             body = "اشتراكك انتهى. تواصل مع المطور لتجديده."
         else:
             body = "مفيش اشتراك مسجل عليك."
-        return edit(chat, mid, "💎 الاشتراك\n" + body + "\n\nللتجديد تواصل مع المطور.",
+        return edit(chat, mid, "💎 الاشتراك\n" + body + "\n\n" + sub_dev_block(),
                     [[{"text": dev_label(), "url": dev_link()}], [btn("⬅️ رجوع", "home", "primary")]])
     if key == "games":
         kb = [[btn(e, "dice:" + e) for e in ("🎲", "🎯", "🏀")], [btn(e, "dice:" + e) for e in ("⚽", "🎳", "🎰")]]
@@ -1485,7 +1512,7 @@ def handle_callback(cb):
     c = db(); c.execute("INSERT OR IGNORE INTO owners VALUES(?,?,?)", (uid, cb["from"].get("first_name", ""), int(time.time()))); c.commit(); c.close()
     d = cb["data"]
     if d.startswith("rp:"):
-        if uid != ADMIN_ID:
+        if not is_admin(uid):
             return
         try:
             rid = int(d[3:])
@@ -1498,7 +1525,7 @@ def handle_callback(cb):
         return edit(chat, mid, "✍️ اكتب الرد اللي هيتبعت لـ " + (r["name"] or str(r["uid"])) + " (" + str(r["uid"]) + "):",
                     [[btn("↩️ رسائل المستخدمين", "g:inbox", "primary")]])
     if d.startswith("gs:"):
-        if uid != ADMIN_ID:
+        if not is_admin(uid):
             return
         p = d.split(":")
         back = [[btn("↩️ لوحة الأدمن", "m:admin", "primary")]]
@@ -1539,7 +1566,7 @@ def handle_callback(cb):
             return edit(chat, mid, "✅ تم.\n\n" + renew_text(tu), renew_kb(tu))
         return
     if d.startswith("fd:"):
-        if uid != ADMIN_ID:
+        if not is_admin(uid):
             return
         p = d.split(":")
         if p[1] == "t":
@@ -1563,11 +1590,11 @@ def handle_callback(cb):
     if "forced" in d and d not in ("g:forced", "set:gforced", "m:forced"):
         return
     if d == "g:fclr":
-        if uid == ADMIN_ID:
+        if is_admin(uid):
             gput("forced_ch", ""); gput("forced_title", ""); gput("forced_dname", ""); _FCACHE.clear(); return show(chat, mid, "gforced")
         return
     if any(x in d for x in ("gbans", "gmutes", "g:open", "g:maint", "set:maint", "m:admin", "g:forced", "set:gforced", "g:submode", "g:freedays", "g:inbox", "g:link", "g:dev", "set:dev", "set:gname", "m:acct")):
-        if uid != ADMIN_ID:
+        if not is_admin(uid):
             return
         if "gbans" in d or "gmutes" in d:
             CTX.owner = 0
@@ -1606,7 +1633,7 @@ def handle_callback(cb):
     if d == "home":
         set_state(uid, None); return home(chat, mid)
     if d.startswith("m:"):
-        if d[2:] in ("toggle", "admin") and uid != ADMIN_ID:
+        if d[2:] in ("toggle", "admin") and not is_admin(uid):
             return
         set_state(uid, None); return show(chat, mid, d[2:])
     if d.startswith("add:"):
@@ -1668,7 +1695,7 @@ def handle_callback(cb):
         n = wipe_customers()
         return edit(chat, mid, f"🗑 تم مسح {n} رسالة.", BACK)
     if d == "adm_toggle":
-        if uid != ADMIN_ID:
+        if not is_admin(uid):
             return
         put("enabled", "0" if flag("enabled", "1") else "1"); return show(chat, mid, "admin")
     if d == "bc_go":
@@ -1719,7 +1746,7 @@ def handle_admin_text(m):
     if not st:
         return False
     if st == "set:devuser":
-        if uid != ADMIN_ID:
+        if not is_admin(uid):
             set_state(uid, None); return True
         v = text.strip()
         if v == "-":
@@ -1736,7 +1763,7 @@ def handle_admin_text(m):
         send(uid, "اليوزر غلط. ابعته من غير @ بحروف إنجليزي وأرقام و _ بس (5 لـ 32 حرف).")
         return True
     if st == "set:dev":
-        if uid != ADMIN_ID:
+        if not is_admin(uid):
             set_state(uid, None); return True
         v = text.strip()
         if v.lstrip("-").isdigit() and len(v.strip("-")) >= 6:
@@ -1750,7 +1777,7 @@ def handle_admin_text(m):
         send(uid, "✅ تم الحفظ.\nجهة اتصال المطور: " + dev_contact() + "\nالزرار هيستخدم: " + dev_link())
         home(uid); return True
     if st == "set:gforced":
-        if uid != ADMIN_ID:
+        if not is_admin(uid):
             set_state(uid, None); return True
         ch = text.strip()
         g_ = api("getChat", chat_id=ch)
@@ -1776,7 +1803,7 @@ def handle_admin_text(m):
              "\n\nدلوقتي اكتب الاسم اللي هيظهر في الزرار (مثال: بوستات).\nلو مش عايز، ابعت - وهيستخدم اسم القناة الحقيقي.")
         return True
     if st == "set:gname":
-        if uid != ADMIN_ID:
+        if not is_admin(uid):
             set_state(uid, None); return True
         if not gget("forced_ch"):
             set_state(uid, None); send(uid, "مفيش قناة محددة لسه."); return True
@@ -1792,7 +1819,7 @@ def handle_admin_text(m):
         home(uid)
         return True
     if st.startswith("gs:"):
-        if uid != ADMIN_ID:
+        if not is_admin(uid):
             set_state(uid, None); return True
         p = st.split(":")
         if p[1] == "find":
@@ -1808,7 +1835,7 @@ def handle_admin_text(m):
             send(uid, "✅ تم.\n\n" + renew_text(tu), renew_kb(tu)); return True
         set_state(uid, None); return True
     if st.startswith("rp:"):
-        if uid != ADMIN_ID:
+        if not is_admin(uid):
             set_state(uid, None); return True
         try:
             rid = int(st[3:])
@@ -1827,7 +1854,7 @@ def handle_admin_text(m):
             send(uid, "⚠️ الرد مبعتش: " + str(rr.get("description") or "المستخدم قافل البوت"))
         home(uid); return True
     if st == "g:ftest":
-        if uid != ADMIN_ID:
+        if not is_admin(uid):
             set_state(uid, None); return True
         tx = text.strip()
         if not tx.lstrip("-").isdigit():
@@ -1836,7 +1863,7 @@ def handle_admin_text(m):
         send(uid, "اختبار القناة " + (gget("forced_ch") or "-") + " للـ ID " + tx + ":\n" + forced_describe(st_, d_))
         set_state(uid, None); home(uid); return True
     if st == "fd:add":
-        if uid != ADMIN_ID:
+        if not is_admin(uid):
             set_state(uid, None); return True
         parts = text.split()
         try:
@@ -1854,7 +1881,7 @@ def handle_admin_text(m):
         except Exception:
             send(uid, "الشكل غلط. مثال:\n2026-12-05\nأو\n2026-12-05 2026-12-08"); return True
     if st in ("add:gbans", "add:gmutes", "set:maint"):
-        if uid != ADMIN_ID:
+        if not is_admin(uid):
             set_state(uid, None); return True
         CTX.owner = 0
         if st == "set:maint":
@@ -2074,7 +2101,7 @@ def handle_message(m):
             send(uid, "اكتب مشكلتك في رسالة نصية.")
         return
     if text.startswith("/id"):
-        if uid != ADMIN_ID:
+        if not is_admin(uid):
             return
         return send(uid, f"رقم الـ ID بتاعك: {uid}")
     parts = text.split()
@@ -2091,7 +2118,7 @@ def handle_message(m):
     o = get_ctx(uid)
     if o:
         return customer_flow(o, m)
-    if uid != ADMIN_ID and text.strip() and not text.strip().startswith("/") and not get_state(uid):
+    if not is_admin(uid) and text.strip() and not text.strip().startswith("/") and not get_state(uid):
         rep = m.get("reply_to_message") or {}
         mid = rep.get("message_id")
         row = open_report(uid)
@@ -2105,7 +2132,7 @@ def handle_message(m):
     cmf = closed_msg(uid)
     if cmf:
         return send(uid, cmf, SUPPORT_KB)
-    if uid == ADMIN_ID:
+    if is_admin(uid):
         return send(uid, "اضغط /start عشان تفتح لوحة التحكم.")
     CTX.owner = uid
     return send(uid, "اختر من القائمة 👆", main_kb(uid))
