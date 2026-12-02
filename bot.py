@@ -876,6 +876,7 @@ CUR_ALIASES = {
     "ETH": ["eth", "ايثيريوم", "ايثريوم", "ethereum"],
     "BTC": ["btc", "بيتكوين", "بتكوين", "bitcoin"],
 }
+CUR_ARROW = "\u21aa"
 CUR_FAIL = "مش قادر أجيب أسعار العملات دلوقتي. جرّب تاني بعد شوية."
 
 
@@ -1009,9 +1010,20 @@ def cur_reply(text):
     return cur_msgs(*p) or [CUR_FAIL]
 
 
+def cur_html(msgs):
+    """One message, each line in its own quote block with the arrow, like the reference."""
+    import html as _h
+    return "\n".join("<blockquote>" + CUR_ARROW + " " + _h.escape(m_).replace("\n", "\n" + CUR_ARROW + " ") + "</blockquote>" for m_ in msgs)
+
+
 def send_curmsgs(to, msgs, bc=None):
-    for m_ in msgs:
-        send(to, m_, bc=bc)
+    if msgs == [CUR_FAIL]:
+        return send(to, CUR_FAIL, bc=bc)
+    r = send(to, cur_html(msgs), bc=bc, parse="HTML")
+    if not (isinstance(r, dict) and r.get("ok")):
+        for m_ in msgs:
+            send(to, m_, bc=bc)
+    return r
 
 
 def handle_inline(q):
@@ -1032,7 +1044,7 @@ def handle_inline(q):
     api("answerInlineQuery", inline_query_id=q["id"], cache_time=60,
         results=[{"type": "article", "id": "cur", "title": msgs[0] + " = " + msgs[1].splitlines()[0].replace("For Buy = ", ""),
                   "description": "اضغط لإرسال التحويل",
-                  "input_message_content": {"message_text": body}}])
+                  "input_message_content": {"message_text": cur_html(msgs), "parse_mode": "HTML"}}])
 
 
 def handle_channel_post(m):
