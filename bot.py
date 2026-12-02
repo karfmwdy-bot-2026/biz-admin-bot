@@ -395,7 +395,7 @@ def freedays_view():
 
 
 TRIAL_SEC = 24 * 3600
-EXPIRED_MSG = "⛔ انتهت فترة اشتراكك. تواصل مع المطور %s لتجديد الاشتراك."
+EXPIRED_MSG = "⛔ انتهت فترة اشتراكك. تواصل مع المطور لتجديد الاشتراك."
 
 
 def ensure_sub(uid, name="", username=""):
@@ -616,8 +616,8 @@ def dev_ref():
 
 
 def dev_label():
-    u = dev_user()
-    return "💬 المطور" + ((" @" + u) if u else "")
+    """The customer button text. The username is stored for the panel only, never printed here."""
+    return "💬 المطور"
 
 
 def dev_link():
@@ -723,7 +723,7 @@ def closed_msg(uid):
     if gget("open", "1") != "1":
         return "🔒 البوت مقفول حالياً."
     if sub_info(uid)[0] == "expired":
-        return EXPIRED_MSG % dev_ref()
+        return EXPIRED_MSG
     return None
 
 
@@ -1149,7 +1149,7 @@ def forced_prompt(uid, chat=None, bc=None):
     target = chat or uid
     if state == "error":
         forced_warn_admin(detail)
-        send(target, "مش قادر أتأكد من اشتراكك في القناة دلوقتي.\nجرّب تاني بعد شوية أو كلّم المطور " + dev_ref() + ".", None, bc)
+        send(target, "مش قادر أتأكد من اشتراكك في القناة دلوقتي.\nجرّب تاني بعد شوية أو كلّم المطور.", None, bc)
         return True
     send(target, "يجب الاشتراك في القناة أولًا.", forced_kb(), bc)
     return True
@@ -1345,7 +1345,7 @@ def show(chat, mid, key):
              "زرار المشاكل شكله: " + dev_label() +
              "\nبيفتح الشات مع: " + dev_contact() +
              "\nاللينك المستخدم: " + dev_link() +
-             "\nاليوزر في الزرار: " + ("@" + dev_user() if dev_user() else "غير محدد"))
+             "\nاليوزر المحفوظ: " + ("@" + dev_user() if dev_user() else "غير محدد") + " (للعرض هنا بس، مش بيظهر على الزرار)")
         return edit(chat, mid, t, [[btn("✏️ تغيير جهة الاتصال", "set:dev", "primary")],
                                    [btn("✏️ تغيير يوزر المطور", "set:devuser", "primary")],
                                    [btn("↩️ لوحة الأدمن", "m:admin", "primary")]])
@@ -1396,10 +1396,11 @@ def show(chat, mid, key):
         elif st == "trial":
             body = "تجربة مجانية - باقي %d ساعة (تنتهي %s)." % (max(1, -(-int(end - time.time()) // 3600)), fmt_ts(end))
         elif st == "expired":
-            body = "اشتراكك انتهى. تواصل مع المطور " + dev_ref() + " لتجديده."
+            body = "اشتراكك انتهى. تواصل مع المطور لتجديده."
         else:
             body = "مفيش اشتراك مسجل عليك."
-        return edit(chat, mid, "💎 الاشتراك\n" + body + "\n\nللتجديد تواصل مع المطور " + dev_ref() + ".", BACK)
+        return edit(chat, mid, "💎 الاشتراك\n" + body + "\n\nللتجديد تواصل مع المطور.",
+                    [[{"text": dev_label(), "url": dev_link()}], [btn("⬅️ رجوع", "home", "primary")]])
     if key == "games":
         kb = [[btn(e, "dice:" + e) for e in ("🎲", "🎯", "🏀")], [btn(e, "dice:" + e) for e in ("⚽", "🎳", "🎰")]]
         return edit(chat, mid, "🎮 الألعاب\nاختار لعبة وهتتبعتلك هنا. العملاء يقدروا يكتبوا /game:", kb + BACK)
@@ -1474,7 +1475,7 @@ def handle_callback(cb):
             return send(uid, "✅ تم الاشتراك بنجاح.", [[btn("فتح القائمة", "st", "primary")]])
         if state == "error":
             forced_warn_admin(detail)
-            return send(uid, "مش قادر أتأكد من اشتراكك دلوقتي.\nجرّب تاني بعد شوية أو كلّم المطور " + dev_ref() + ".")
+            return send(uid, "مش قادر أتأكد من اشتراكك دلوقتي.\nجرّب تاني بعد شوية أو كلّم المطور.")
         return send(uid, "لسه مشتركش في القناة.", forced_kb())
     if cb.get("data") == "st":
         return start_flow(uid, cb.get("from") or {})
@@ -1724,13 +1725,13 @@ def handle_admin_text(m):
         if v == "-":
             gput("dev_user", "")
             set_state(uid, None)
-            send(uid, "✅ تم الحفظ.\nالزر هيبقى: " + dev_label())
+            send(uid, "✅ تم الحفظ.\nاليوزر المحفوظ: @" + dev_user())
             home(uid); return True
         v = v.lstrip("@").strip()
         if 5 <= len(v) <= 32 and all(c.isascii() and (c.isalnum() or c == "_") for c in v):
             gput("dev_user", v)
             set_state(uid, None)
-            send(uid, "✅ تم الحفظ.\nالزر هيبقى: " + dev_label())
+            send(uid, "✅ تم الحفظ.\nاليوزر المحفوظ: @" + dev_user())
             home(uid); return True
         send(uid, "اليوزر غلط. ابعته من غير @ بحروف إنجليزي وأرقام و _ بس (5 لـ 32 حرف).")
         return True
