@@ -148,13 +148,13 @@ def get_state(uid):
 # ---------------- menu ----------------
 # (key, label, default style). Rows are listed right button first (RTL).
 MENU = [
-    [("toggle", "التفعيل والتعطيل", "danger"), ("forced", "الإشتراك الإجباري", "primary")],
+    [("toggle", "التعطيل والتفعيل", "danger"), ("forced", "الإشتراك الإجباري", "primary")],
     [("banned", "الكلمات الممنوعة", "primary"), ("replies", "إدارة الردود", "primary")],
     [("calc", "الآلة الحاسبة", "primary"), ("cmds", "تخصيص الأوامر", "primary")],
     [("media", "إدارة الميديا", "primary"), ("welcome", "رسالة الترحيب", "primary")],
-    [("codes", "أكواد التحويل", "primary"), ("watch", "رصد الحذف والتعديل", "danger")],
-    [("methods", "طرق التحويل", "primary"), ("rates", "أسعار العملات", "primary")],
-    [("bc", "الإذاعة", "primary"), ("muted", "إدارة المكتومين", "primary")],
+    [("watch", "رصد الحذف والتعديل", "danger"), ("codes", "أكواد التحويل", "primary")],
+    [("rates", "أسعار العملات", "primary"), ("methods", "طرق التحويل", "primary")],
+    [("bc", "الإذاعة للعملاء", "primary"), ("muted", "إدارة المكتومين", "primary")],
     [("backup", "النسخ الاحتياطي", "primary"), ("sched", "الرسائل المجدولة", "primary")],
     [("acct", "إعدادات الحساب", "primary"), ("sub", "الاشتراك", "primary")],
     [("games", "الألعاب", "primary"), ("bio", "اختيار النبذة", "primary")],
@@ -194,7 +194,7 @@ def main_kb(viewer=None):
                 continue
             t = label + ICON
             if key == "forced":
-                t = label + (" ✅" if gget("forced_ch") else " ❌")
+                t = label + ICON + (" ✅" if gget("forced_ch") else " ❌")
             r.append(btn(t, "m:" + key, style_of(key, st)))
         if r:
             kb.append(r)
