@@ -1569,6 +1569,22 @@ def _oput(owner, k, v):
     c = db(); c.execute("REPLACE INTO settings VALUES(?,?,?)", (owner, k, str(v))); c.commit(); c.close()
 
 
+def chat_ref(v):
+    """@username, numeric id, or a t.me link -> what getChat accepts."""
+    v = (v or "").strip()
+    low = v.lower()
+    for pre in ("https://t.me/", "http://t.me/", "https://telegram.me/", "http://telegram.me/", "t.me/", "telegram.me/"):
+        if low.startswith(pre):
+            v = v[len(pre):].strip()
+            break
+    v = v.split("?")[0].strip().strip("/")
+    if not v:
+        return v
+    if v.startswith("@") or v.lstrip("-").isdigit():
+        return v
+    return "@" + v
+
+
 def owner_fj_ch(owner):
     return (_oset(owner, "fj_ch") or "").strip()
 
@@ -2376,7 +2392,7 @@ def handle_admin_text(m):
     if st == "fj:ch":
         if not owner_exists(uid):
             set_state(uid, None); return True
-        ch = text.strip()
+        ch = chat_ref(text)
         g_ = api("getChat", chat_id=ch)
         if not g_.get("ok"):
             send(uid, "⚠️ مش قادر أوصل للقناة دي. اتأكد إن اليوزر أو الـ ID صح وإن البوت عضو أو أدمن فيها، وجرّب تاني:")
