@@ -1072,44 +1072,66 @@ def _cur_fmt(v, code):
     return "{:,.2f}".format(v)
 
 
-def cur_msgs(amount, code, label=None):
-    """The conversion as short messages: the amount, the EGP buy/sale, then each other currency."""
+def _amt_txt(v):
+    """The amount the way he typed it: 1 not 1.00."""
+    return ("%g" % v)
+
+
+def cur_view(amount, code, label=None):
+    """The price card: the quote lines plus one copy button per currency, the input currency first.
+    Returns (lines, keyboard) or None when the rates are not there."""
     rates, ts = cur_rates()
     if not rates or code not in rates:
         return None
     usd = amount / rates[code]
-    out = ["%g %s" % (amount, label or code)]
+    lines = ["\u2022 Current price of : " + _amt_txt(amount) + " " + code]
     if code != "EGP":
         mid = usd * rates["EGP"]
-        out.append("For Buy = %.2f EGP\nFor sale = %.2f EGP" % (mid - CUR_SPREAD / 2.0, mid + CUR_SPREAD / 2.0))
+        lines.append("\u2022 Buy = %.2f EGP \u00b7 Sale = %.2f EGP" % (mid - CUR_SPREAD / 2.0, mid + CUR_SPREAD / 2.0))
+    kb = []
+
+    def row(c, txt):
+        kb.append([{"text": c + ": " + txt + " " + c, "copy_text": {"text": txt}}])
+
+    row(code, _amt_txt(amount))
     for c in CUR_ORDER:
-        if c == code or c == "EGP" or c not in rates:
+        if c == code or c not in rates:
             continue
-        out.append(_cur_fmt(usd * rates[c], c) + " " + c)
-    return out
+        row(c, _cur_fmt(usd * rates[c], c))
+    return lines, kb
 
 
 def cur_reply(text):
-    """Conversion messages for free text, None when the message is not an amount + currency."""
+    """The price card for free text, None when the message is not an amount + currency."""
     p = cur_parse(text)
     if not p:
         return None
-    return cur_msgs(*p) or [CUR_FAIL]
+    return cur_view(*p) or ([CUR_FAIL], None)
 
 
-def cur_html(msgs):
-    """One message, each line in its own quote block with the arrow, like the reference."""
+def cur_html(msgs, arrow=True):
+    """One message, each line in its own quote block, like the reference."""
     import html as _h
-    return "\n".join("<blockquote>" + CUR_ARROW + " " + _h.escape(m_).replace("\n", "\n" + CUR_ARROW + " ") + "</blockquote>" for m_ in msgs)
+
+    def one(m_):
+        body = _h.escape(m_)
+        if arrow:
+            body = CUR_ARROW + " " + body.replace("\n", "\n" + CUR_ARROW + " ")
+        return "<blockquote>" + body + "</blockquote>"
+
+    return "\n".join(one(m_) for m_ in msgs)
 
 
-def send_curmsgs(to, msgs, bc=None):
-    if msgs == [CUR_FAIL]:
+def send_curmsgs(to, view, bc=None):
+    """Send the price card, stepping down if Telegram rejects the buttons or the blockquote."""
+    lines, kb = view
+    if lines == [CUR_FAIL]:
         return send(to, CUR_FAIL, bc=bc)
-    r = send(to, cur_html(msgs), bc=bc, parse="HTML")
+    r = send(to, cur_html(lines, arrow=False), kb=kb, bc=bc, parse="HTML")
     if not (isinstance(r, dict) and r.get("ok")):
-        for m_ in msgs:
-            send(to, m_, bc=bc)
+        r = send(to, cur_html(lines, arrow=False), bc=bc, parse="HTML")
+    if not (isinstance(r, dict) and r.get("ok")):
+        r = send(to, "\n".join(lines), bc=bc)
     return r
 
 
@@ -1133,18 +1155,22 @@ def handle_inline(q):
         api("answerInlineQuery", inline_query_id=q["id"], results=[], cache_time=5,
             switch_pm_text="اكتب مبلغ وعملة، مثال: 1 دولار", switch_pm_parameter="cur")
         return
-    msgs = cur_msgs(*p)
-    if not msgs:
+    view = cur_view(*p)
+    if not view:
         api("answerInlineQuery", inline_query_id=q["id"], cache_time=10,
             results=[{"type": "article", "id": "cur", "title": CUR_FAIL,
                       "description": "الأسعار مش متاحة دلوقتي",
                       "input_message_content": {"message_text": CUR_FAIL}}])
         return
-    body = "\n".join(msgs)
-    api("answerInlineQuery", inline_query_id=q["id"], cache_time=60,
-        results=[{"type": "article", "id": "cur", "title": msgs[0] + " = " + msgs[1].splitlines()[0].replace("For Buy = ", ""),
-                  "description": "اضغط لإرسال التحويل",
-                  "input_message_content": {"message_text": cur_html(msgs), "parse_mode": "HTML"}}])
+    lines, kb = view
+    _res = {"type": "article", "id": "cur", "title": _amt_txt(p[0]) + " " + p[1],
+            "description": "اضغط لإرسال السعر مع أزرار النسخ",
+            "reply_markup": {"inline_keyboard": kb},
+            "input_message_content": {"message_text": cur_html(lines, arrow=False), "parse_mode": "HTML"}}
+    r = api("answerInlineQuery", inline_query_id=q["id"], cache_time=60, results=[_res])
+    if not (isinstance(r, dict) and r.get("ok")):
+        _res.pop("reply_markup", None)
+        api("answerInlineQuery", inline_query_id=q["id"], cache_time=60, results=[_res])
 
 
 def handle_channel_post(m):
@@ -1323,21 +1349,97 @@ UNMUTE_WORDS = ("فك الكتم", "الغاء الكتم", "إلغاء الكت
 WIPE_WORDS = ("مسح", "امسح", "مسح الشات", "امسح الشات", "مسح المحادثة", "امسح المحادثة")
 
 
-def chat_wipe(bc, chat_id, skip=None):
-    """Delete every message the bot recorded in one business chat. Returns (deleted, failed)."""
-    skip = skip or ()
+WIPE_DEPTH = 1000  # how far below the command message we sweep ids, since bots can't list history
+
+
+def biz_rights(bc):
+    """The business bot rights Telegram reports for this connection ({} when it can't tell)."""
+    try:
+        r = api("getBusinessConnection", business_connection_id=bc)
+    except Exception:
+        return {}
+    if not r.get("ok"):
+        return {}
+    res = r.get("result")
+    if not isinstance(res, dict):
+        return {}
+    rights = res.get("rights")
+    return rights if isinstance(rights, dict) else {}
+
+
+def del_batch(bc, ids, budget):
+    """Delete ids from one chat. A failing batch is split in half so one bad id can't kill the rest."""
+    if not ids or budget[0] <= 0:
+        return 0, len(ids)
+    budget[0] -= 1
+    r = api("deleteBusinessMessages", business_connection_id=bc, message_ids=ids)
+    if r.get("ok"):
+        return len(ids), 0
+    if len(ids) == 1:
+        return 0, 1
+    h = len(ids) // 2
+    d1, f1 = del_batch(bc, ids[:h], budget)
+    d2, f2 = del_batch(bc, ids[h:], budget)
+    return d1 + d2, f1 + f2
+
+
+def chat_wipe_ids(bc, chat_id, skip=None, cmd_mid=None, depth=WIPE_DEPTH):
+    """The ids to clear in one business chat: what the bot recorded plus a countdown below the
+    command message, since a bot cannot list the chat history itself."""
+    skip = set(x for x in (skip or ()) if x)
     c = db(); rows = c.execute("SELECT mid FROM bmsgs WHERE bc=? AND chat=?", (bc, chat_id)).fetchall(); c.close()
-    ids = [r["mid"] for r in rows if r["mid"] and r["mid"] not in skip]
-    done = failed = 0
-    for i in range(0, len(ids), 100):
-        chunk = ids[i:i + 100]
-        r = api("deleteBusinessMessages", business_connection_id=bc, message_ids=chunk)
-        if r.get("ok"):
-            done += len(chunk)
-        else:
-            failed += len(chunk)
+    ids = set(r["mid"] for r in rows if r["mid"])
+    if cmd_mid:
+        ids.update(range(max(1, cmd_mid - depth), cmd_mid))
     c = db(); c.execute("DELETE FROM bmsgs WHERE bc=? AND chat=?", (bc, chat_id)); c.commit(); c.close()
+    return sorted((i for i in ids if i not in skip), reverse=True)
+
+
+def chat_wipe(bc, ids):
+    """Send the deletions. (accepted, failed) - accepted means Telegram took the call, not that the
+    messages are gone, so the count is only reported from the confirmation Telegram sends back."""
+    done = failed = 0
+    budget = [60]
+    for i in range(0, len(ids), 100):
+        d, f = del_batch(bc, ids[i:i + 100], budget)
+        done += d; failed += f
+        if budget[0] <= 0:
+            failed += max(0, len(ids) - (i + 100))
+            break
     return done, failed
+
+
+WIPE_WAIT = 10  # seconds to wait for Telegram's deleted_business_messages confirmation
+WIPE_NO_RIGHT = ("\u26a0\ufe0f البوت مش معاه صلاحية حذف رسائل الشات.\n"
+                 "فعّل «حذف الرسائل» للبوت في إعدادات البوت للأعمال في تيليجرام، وبعدين جرّب تاني.")
+WIPE_UNCONFIRMED = ("\u26a0\ufe0f بعت طلب المسح لتيليجرام ومفيش تأكيد إن الرسائل اتمسحت.\n"
+                    "لو الرسائل لسه ظاهرة عندك، فعّل «حذف الرسائل» للبوت في إعدادات البوت للأعمال.")
+PENDING_WIPE = {}  # (bc, chat) -> what we asked to delete, until Telegram confirms
+
+
+def msg_id(r):
+    if not isinstance(r, dict):
+        return 0
+    return (r.get("result") or {}).get("message_id") or 0
+
+
+def wipe_watch(bc, chat, ids, owner, mid):
+    """Wait for Telegram's confirmation, then say what really went."""
+    PENDING_WIPE[(bc, chat)] = {"ids": set(ids), "owner": owner, "mid": mid, "ts": int(time.time()), "got": set()}
+    threading.Thread(target=wipe_finish, args=(bc, chat), daemon=True).start()
+
+
+def wipe_finish(bc, chat):
+    time.sleep(WIPE_WAIT)
+    p = PENDING_WIPE.pop((bc, chat), None)
+    if not p:
+        return
+    got = p.get("got") or set()
+    txt = ("\u2705 اتمسح الشات (" + str(len(got)) + " رسالة).") if got else WIPE_UNCONFIRMED
+    if p.get("mid"):
+        api("editMessageText", chat_id=p["owner"], message_id=p["mid"], text=txt)
+    else:
+        send(p["owner"], txt)
 
 
 def notify_violation(owner, u, uid, reason, text, place):
@@ -2017,10 +2119,12 @@ def wipe_customers():
     for r in rows:
         groups.setdefault(r["bc"], []).append(r["mid"])
     for bc, ids in groups.items():
+        budget = [60]
         for i in range(0, len(ids), 100):
-            r = api("deleteBusinessMessages", business_connection_id=bc, message_ids=ids[i:i + 100])
-            if r.get("ok"):
-                n += len(ids[i:i + 100])
+            d, f = del_batch(bc, ids[i:i + 100], budget)
+            n += d
+            if budget[0] <= 0:
+                break
     for bc in groups:
         c.execute("DELETE FROM bmsgs WHERE bc=? AND uid<>0 AND uid<>?", (bc, o))
     c.commit(); c.close()
@@ -2049,8 +2153,8 @@ def handle_admin_text(m):
             send(uid, "مش فاهم المبلغ. اكتب مثلًا: 1 دولار أو 500 جنيه أو 2 ton")
             return True
         set_state(uid, None)
-        msgs = cur_msgs(*p)
-        send_curmsgs(uid, msgs) if msgs else send(uid, CUR_FAIL)
+        view = cur_view(*p)
+        send_curmsgs(uid, view) if view else send(uid, CUR_FAIL)
         home(uid)
         return True
     if st == "set:devuser":
@@ -2499,18 +2603,15 @@ def handle_business_message(m, edited=False):
         _t = text.strip()
         if _t in WIPE_WORDS:
             print("[biz] wipe command from the owner", flush=True)
-            _d, _f = chat_wipe(bc, chat, skip=[m["message_id"]])
             api("deleteBusinessMessages", business_connection_id=bc, message_ids=[m["message_id"]])
-            if _d:
-                _out = "✅ اتمسح الشات (" + str(_d) + " رسالة)."
-            else:
-                _out = "✅ مفيش رسائل مسجلة في الشات ده."
-            if _f and _d:
-                _out += "\n⚠️ " + str(_f) + " رسالة تيليجرام رفض يمسحها (بيمنع مسح الأقدم من 48 ساعة)."
-            elif _f:
-                _out += ("\n⚠️ تيليجرام رفض يمسح " + str(_f) + " رسالة.\n"
-                         "اتأكد إن حساب البزنس مسموح للبوت يمسح الرسائل، والأقدم من 48 ساعة مش بيتشال.")
-            send(owner, _out)
+            _rts = biz_rights(bc)
+            if _rts and not _rts.get("can_delete_all_messages"):
+                send(owner, WIPE_NO_RIGHT)
+                return
+            _ids = chat_wipe_ids(bc, chat, skip=[m["message_id"]], cmd_mid=m["message_id"])
+            _mid = msg_id(send(owner, "\u23f3 جاري مسح الشات..."))
+            chat_wipe(bc, _ids)
+            wipe_watch(bc, chat, _ids, owner, _mid)
             return
         if _t in MUTE_WORDS or _t in UNMUTE_WORDS:
             print("[biz] mute command from the owner", flush=True)
@@ -2564,6 +2665,9 @@ def handle_deleted_business(d):
     if not owner or not en:
         return
     CTX.owner = owner
+    _p = PENDING_WIPE.get((bc, chat))
+    if _p:
+        _p["got"].update(d.get("message_ids") or [])
     if not flag("watch"):
         return
     c = db()
