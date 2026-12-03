@@ -54,6 +54,7 @@ def init():
     CREATE TABLE IF NOT EXISTS conns(bc TEXT PRIMARY KEY, owner INTEGER, enabled INTEGER DEFAULT 1);
     CREATE TABLE IF NOT EXISTS groups(chat INTEGER PRIMARY KEY, owner INTEGER);
     CREATE TABLE IF NOT EXISTS bmsgs(bc TEXT, chat INTEGER, mid INTEGER, uid INTEGER, text TEXT, ts INTEGER, PRIMARY KEY(bc,chat,mid));
+    CREATE TABLE IF NOT EXISTS botsent(bc TEXT, chat INTEGER, mid INTEGER, ts INTEGER, PRIMARY KEY(bc,chat,mid));
     CREATE TABLE IF NOT EXISTS subs(uid INTEGER PRIMARY KEY, name TEXT, username TEXT, first INTEGER, sub_end INTEGER DEFAULT 0, cancelled INTEGER DEFAULT 0, act_ts INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS sched(id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER, at INTEGER, text TEXT, done INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, name TEXT, username TEXT, text TEXT, ts INTEGER, status INTEGER DEFAULT 0, admin_mid INTEGER DEFAULT 0, thread_mid INTEGER DEFAULT 0, is_open INTEGER DEFAULT 1);
@@ -143,6 +144,8 @@ def send(chat, text, kb=None, bc=None, parse=None):
     if kb and not r.get("ok") and _kb_has_icon(kb):
         p["reply_markup"] = {"inline_keyboard": _kb_plain(kb)}
         r = api("sendMessage", **p)
+    if bc and isinstance(r, dict) and r.get("ok"):
+        _remember_bot(chat, msg_id(r), bc)
     return r
 
 
@@ -1347,6 +1350,7 @@ def mute_del(owner, uid):
 MUTE_WORDS = ("كتم", "اكتم", "كتمه", "اكتمه")
 UNMUTE_WORDS = ("فك الكتم", "الغاء الكتم", "إلغاء الكتم", "فك", "افك")
 WIPE_WORDS = ("مسح", "امسح", "مسح الشات", "امسح الشات", "مسح المحادثة", "امسح المحادثة")
+CHAT_WIPE_WORDS = ("مسح الشات", "امسح الشات", "مسح المحادثة", "امسح المحادثة")
 
 
 WIPE_DEPTH = 1000  # how far below the command message we sweep ids, since bots can't list history
@@ -1381,6 +1385,24 @@ def del_batch(bc, ids, budget):
     d1, f1 = del_batch(bc, ids[:h], budget)
     d2, f2 = del_batch(bc, ids[h:], budget)
     return d1 + d2, f1 + f2
+
+
+def _remember_bot(chat, mid, bc):
+    """Remember a message the bot itself sent, so plain "مسح" can take its own replies back."""
+    if not mid:
+        return
+    try:
+        c = db(); c.execute("REPLACE INTO botsent VALUES(?,?,?,?)", (bc, chat, mid, int(time.time())))
+        c.commit(); c.close()
+    except Exception as e:
+        print("remember bot msg error", repr(e), flush=True)
+
+
+def bot_msg_ids(bc, chat_id):
+    """The bot's own messages in one chat, newest first."""
+    c = db(); rows = c.execute("SELECT mid FROM botsent WHERE bc=? AND chat=? ORDER BY mid DESC", (bc, chat_id)).fetchall()
+    c.execute("DELETE FROM botsent WHERE bc=? AND chat=?", (bc, chat_id)); c.commit(); c.close()
+    return [r["mid"] for r in rows if r["mid"]]
 
 
 def chat_wipe_ids(bc, chat_id, skip=None, cmd_mid=None, depth=WIPE_DEPTH):
@@ -2604,12 +2626,16 @@ def handle_business_message(m, edited=False):
         if _t in WIPE_WORDS:
             print("[biz] wipe command from the owner", flush=True)
             api("deleteBusinessMessages", business_connection_id=bc, message_ids=[m["message_id"]])
-            _rts = biz_rights(bc)
-            if _rts and not _rts.get("can_delete_all_messages"):
-                send(owner, WIPE_NO_RIGHT)
-                return
-            _ids = chat_wipe_ids(bc, chat, skip=[m["message_id"]], cmd_mid=m["message_id"])
-            _mid = msg_id(send(owner, "\u23f3 جاري مسح الشات..."))
+            if _t in CHAT_WIPE_WORDS:
+                _rts = biz_rights(bc)
+                if _rts and not _rts.get("can_delete_all_messages"):
+                    send(owner, WIPE_NO_RIGHT)
+                    return
+                _ids = chat_wipe_ids(bc, chat, skip=[m["message_id"]], cmd_mid=m["message_id"])
+                _mid = msg_id(send(owner, "\u23f3 جاري مسح الشات..."))
+            else:
+                _ids = bot_msg_ids(bc, chat)
+                _mid = msg_id(send(owner, "\u23f3 جاري مسح ردود البوت..."))
             chat_wipe(bc, _ids)
             wipe_watch(bc, chat, _ids, owner, _mid)
             return
