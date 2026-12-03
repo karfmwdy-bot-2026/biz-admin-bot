@@ -31,6 +31,7 @@ try:
 except Exception:
     TZ = datetime.timezone(datetime.timedelta(hours=2))
 ICON = " 📢"
+WARN_LIMIT = 3
 BOT_DESC = ("🔥 بوت أعمال لإدارة عملائك بسهولة — رسالة ترحيب، ردود تلقائية، كلمات ممنوعة، "
             "وإذاعة لكل عملائك.")
 
@@ -1109,6 +1110,15 @@ def send_curmsgs(to, msgs, bc=None):
     if not (isinstance(r, dict) and r.get("ok")):
         for m_ in msgs:
             send(to, m_, bc=bc)
+    return r
+
+
+def send_warn(chat, n, bc=None):
+    """The violation warning, in the same quote-block style as the currency output, with a plain fallback."""
+    line = "تحذير: عدم إرسال رسائل ممنوعة. تحذير " + str(n)
+    r = send(chat, cur_html([line]), bc=bc, parse="HTML")
+    if not (isinstance(r, dict) and r.get("ok")):
+        r = send(chat, CUR_ARROW + " " + line, bc=bc)
     return r
 
 
@@ -2374,8 +2384,11 @@ def handle_message(m):
         if flag("enabled", "1") and (is_muted(uid) or violates(m, text)):
             api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
             if not is_muted(uid):
-                send(chat["id"], f"⚠️ {u.get('first_name','')} الرسالة اتحذفت لأنها مخالفة. لو اتكررت هيتكتم.")
-                notify_violation(owner, u, uid, violation(m, text) or "مخالفة", text, "الجروب")
+                _n = notify_violation(owner, u, uid, violation(m, text) or "مخالفة", text, "الجروب")
+                if _n > WARN_LIMIT:
+                    mute_add(owner, uid)
+                else:
+                    send_warn(chat["id"], _n)
         conv = cur_reply(text)
         if conv:
             send_curmsgs(chat["id"], conv)
@@ -2526,7 +2539,10 @@ def handle_business_message(m, edited=False):
     if _v:
         api("deleteBusinessMessages", business_connection_id=bc, message_ids=[m["message_id"]])
         _n = notify_violation(owner, u, uid, _v, text, "شات البزنس")
-        send(chat, "⚠️ الرسالة اتحذفت لأن فيها كلمة ممنوعة. التحذير رقم " + str(_n) + ". لو اتكررت هتتكتم.", bc=bc)
+        if _n > WARN_LIMIT:
+            mute_add(owner, uid)
+        else:
+            send_warn(chat, _n, bc=bc)
         return
     if new:
         send(chat, welcome_text(u), bc=bc)
