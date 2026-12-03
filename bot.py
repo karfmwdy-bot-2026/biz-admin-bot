@@ -1102,7 +1102,7 @@ def cur_view(amount, code, label=None):
     kb = []
 
     def row(c, txt):
-        kb.append([{"text": c + ": " + txt + " " + c, "copy_text": {"text": txt}}])
+        kb.append([{"text": c + ": " + txt + " " + c, "copy_text": {"text": txt.replace(",", "")}}])
 
     row(code, _amt_txt(amount))
     for c in CUR_ORDER:
