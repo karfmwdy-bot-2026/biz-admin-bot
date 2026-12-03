@@ -132,7 +132,7 @@ def api_upload(method, file_bytes, filename, **fields):
         return {}
 
 
-def send(chat, text, kb=None, bc=None, parse=None):
+def send(chat, text, kb=None, bc=None, parse=None, reply_to=None):
     p = {"chat_id": chat, "text": text}
     if kb:
         p["reply_markup"] = {"inline_keyboard": kb}
@@ -140,7 +140,12 @@ def send(chat, text, kb=None, bc=None, parse=None):
         p["business_connection_id"] = bc
     if parse:
         p["parse_mode"] = parse
+    if reply_to:
+        p["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
     r = api("sendMessage", **p)
+    if not r.get("ok") and "reply_parameters" in p:
+        p.pop("reply_parameters", None)
+        r = api("sendMessage", **p)
     if kb and not r.get("ok") and _kb_has_icon(kb):
         p["reply_markup"] = {"inline_keyboard": _kb_plain(kb)}
         r = api("sendMessage", **p)
@@ -180,6 +185,7 @@ def get_state(uid):
 # (key, label, default style). Rows are listed right button first (RTL).
 MENU = [
     [("toggle", "التعطيل والتفعيل", "danger"), ("forced", "الإشتراك الإجباري", "primary")],
+    [("myfj", "اشتراك إجباري لقناتي", "primary")],
     [("banned", "الكلمات الممنوعة", "primary"), ("replies", "إدارة الردود", "primary")],
     [("calc", "الآلة الحاسبة", "primary"), ("cmds", "تخصيص الأوامر", "primary")],
     [("cur", "تحويل العملات", "primary")],
@@ -270,6 +276,8 @@ def main_kb(viewer=None):
         for key, label, st in row:
             if key in ("forced", "toggle", "acct") and not is_admin(who):
                 continue
+            if key == "myfj" and not owner_exists(who):
+                continue
             t = label
             after = ""
             if key == "forced":
@@ -293,14 +301,14 @@ def header():
     return f"حالة الربط: {link}\n{sub_line(OWN())}\nاختر من القائمة 💬"
 
 
-def home(chat, mid=None):
+def home(chat, mid=None, reply_to=None):
     if mid:
         edit(chat, mid, header(), main_kb(chat))
     else:
-        send(chat, header(), main_kb(chat))
+        send(chat, header(), main_kb(chat), reply_to=reply_to)
 
 
-def start_flow(uid, u):
+def start_flow(uid, u, reply_to=None):
     """The /start entry point: same checks, same state reset, same menu. Also used by the "فتح القائمة" button."""
     ensure_sub(uid, (u or {}).get("first_name", ""), (u or {}).get("username", ""))
     cm = closed_msg(uid)
@@ -312,7 +320,7 @@ def start_flow(uid, u):
     c = db(); c.execute("INSERT OR IGNORE INTO owners VALUES(?,?,?)", (uid, (u or {}).get("first_name", ""), int(time.time()))); c.commit(); c.close()
     set_ctx(uid, None); set_state(uid, None)
     close_threads(uid)
-    return home(uid)
+    return home(uid, reply_to=reply_to)
 
 
 BACK = [[btn("⬅️ رجوع", "home", "primary")]]
@@ -1125,30 +1133,30 @@ def cur_html(msgs, arrow=True):
     return "\n".join(one(m_) for m_ in msgs)
 
 
-def send_curmsgs(to, view, bc=None):
+def send_curmsgs(to, view, bc=None, reply_to=None):
     """Send the price card, stepping down if Telegram rejects the buttons or the blockquote."""
     lines, kb = view
     if lines == [CUR_FAIL]:
-        return send(to, CUR_FAIL, bc=bc)
-    r = send(to, cur_html(lines, arrow=False), kb=kb, bc=bc, parse="HTML")
+        return send(to, CUR_FAIL, bc=bc, reply_to=reply_to)
+    r = send(to, cur_html(lines, arrow=False), kb=kb, bc=bc, parse="HTML", reply_to=reply_to)
     if not (isinstance(r, dict) and r.get("ok")):
-        r = send(to, cur_html(lines, arrow=False), bc=bc, parse="HTML")
+        r = send(to, cur_html(lines, arrow=False), bc=bc, parse="HTML", reply_to=reply_to)
     if not (isinstance(r, dict) and r.get("ok")):
-        r = send(to, "\n".join(lines), bc=bc)
+        r = send(to, "\n".join(lines), bc=bc, reply_to=reply_to)
     return r
 
 
-def send_note(chat, line, bc=None):
+def send_note(chat, line, bc=None, reply_to=None):
     """One line in the same quote-block style as the currency output, with a plain fallback."""
-    r = send(chat, cur_html([line]), bc=bc, parse="HTML")
+    r = send(chat, cur_html([line]), bc=bc, parse="HTML", reply_to=reply_to)
     if not (isinstance(r, dict) and r.get("ok")):
-        r = send(chat, CUR_ARROW + " " + line, bc=bc)
+        r = send(chat, CUR_ARROW + " " + line, bc=bc, reply_to=reply_to)
     return r
 
 
-def send_warn(chat, n, bc=None):
+def send_warn(chat, n, bc=None, reply_to=None):
     """The violation warning in the quote-block style."""
-    return send_note(chat, "تحذير: عدم إرسال رسائل ممنوعة. تحذير " + str(n), bc=bc)
+    return send_note(chat, "تحذير: عدم إرسال رسائل ممنوعة. تحذير " + str(n), bc=bc, reply_to=reply_to)
 
 
 def handle_inline(q):
@@ -1247,7 +1255,7 @@ def do_broadcast(owner, text, aud="cust"):
     send(owner, "✅ الإذاعة خلصت (" + audience_name(aud) + ")\nوصلت: " + str(ok) + "\nفشلت: " + str(fail))
 
 
-def customer_cmds(uid, text, bc=None, chat=None):
+def customer_cmds(uid, text, bc=None, chat=None, reply_to=None):
     """Commands/keywords available to customers. Returns True if handled."""
     to = chat or uid
     low = text.lower().strip()
@@ -1255,18 +1263,18 @@ def customer_cmds(uid, text, bc=None, chat=None):
         name = low[1:].split()[0].split("@")[0]
         if name in ("codes", "كود", "الاكواد"):
             rows = items("code")
-            send(to, "🔢 أكواد التحويل:\n" + ("\n".join(f"• {r['k']}: {r['v']}" for r in rows) or "لا يوجد."), bc=bc); return True
+            send(to, "🔢 أكواد التحويل:\n" + ("\n".join(f"• {r['k']}: {r['v']}" for r in rows) or "لا يوجد."), bc=bc, reply_to=reply_to); return True
         if name in ("methods", "طرق"):
             rows = items("method")
-            send(to, "🏦 طرق التحويل:\n" + ("\n".join(f"• {r['k']}: {r['v']}" for r in rows) or "لا يوجد."), bc=bc); return True
+            send(to, "🏦 طرق التحويل:\n" + ("\n".join(f"• {r['k']}: {r['v']}" for r in rows) or "لا يوجد."), bc=bc, reply_to=reply_to); return True
         if name in ("rates", "اسعار"):
-            send(to, rates_text(), bc=bc); return True
+            send(to, rates_text(), bc=bc, reply_to=reply_to); return True
         if name == "calc":
             r = calc(text.split(None, 1)[1]) if len(text.split(None, 1)) > 1 else None
-            send(to, ("🧮 " + r) if r else "اكتب العملية بعد الأمر، مثال: /calc 5*12", bc=bc); return True
+            send(to, ("🧮 " + r) if r else "اكتب العملية بعد الأمر، مثال: /calc 5*12", bc=bc, reply_to=reply_to); return True
         for r in items("cmd"):
             if r["k"].lower() == name:
-                send(to, r["v"], bc=bc); return True
+                send(to, r["v"], bc=bc, reply_to=reply_to); return True
         return False
     for r in items("reply"):
         if r["k"].lower() in low:
@@ -1279,7 +1287,7 @@ def customer_cmds(uid, text, bc=None, chat=None):
                     kb = [[{"text": _lbl, "url": _url.strip()}]]
                 else:
                     kb = [[btn(_lbl, "st", "primary")]]
-            send(to, r["v"], kb, bc)
+            send(to, r["v"], kb, bc, reply_to=reply_to)
             _stk = item_get("rstk", r["k"])
             if _stk:
                 p = {"chat_id": to, "sticker": _stk}
@@ -1289,7 +1297,7 @@ def customer_cmds(uid, text, bc=None, chat=None):
             return True
     conv = cur_reply(text)
     if conv:
-        send_curmsgs(to, conv, bc=bc)
+        send_curmsgs(to, conv, bc=bc, reply_to=reply_to)
         return True
     return False
 
@@ -1445,9 +1453,24 @@ def msg_id(r):
     return (r.get("result") or {}).get("message_id") or 0
 
 
+def person_label(owner, uid):
+    """Who a business chat is with: @username, else the display name, else the numeric id."""
+    try:
+        c = db(); r = c.execute("SELECT name,username FROM users WHERE owner=? AND id=?", (owner, uid)).fetchone(); c.close()
+    except Exception:
+        r = None
+    if r:
+        if (r["username"] or "").strip():
+            return "@" + r["username"].strip().lstrip("@")
+        if (r["name"] or "").strip():
+            return r["name"].strip()
+    return str(uid)
+
+
 def wipe_watch(bc, chat, ids, owner, mid):
     """Wait for Telegram's confirmation, then say what really went."""
-    PENDING_WIPE[(bc, chat)] = {"ids": set(ids), "owner": owner, "mid": mid, "ts": int(time.time()), "got": set()}
+    PENDING_WIPE[(bc, chat)] = {"ids": set(ids), "owner": owner, "mid": mid, "ts": int(time.time()),
+                                "got": set(), "who": person_label(owner, chat)}
     threading.Thread(target=wipe_finish, args=(bc, chat), daemon=True).start()
 
 
@@ -1457,7 +1480,7 @@ def wipe_finish(bc, chat):
     if not p:
         return
     got = p.get("got") or set()
-    txt = ("\u2705 اتمسح الشات (" + str(len(got)) + " رسالة).") if got else WIPE_UNCONFIRMED
+    txt = ("\u2705 اتمسح " + str(len(got)) + " رسالة من شات " + (p.get("who") or str(chat))) if got else WIPE_UNCONFIRMED
     if p.get("mid"):
         api("editMessageText", chat_id=p["owner"], message_id=p["mid"], text=txt)
     else:
@@ -1537,6 +1560,102 @@ def forced_kb():
     return kb
 
 
+def _oset(owner, k, d=""):
+    c = db(); r = c.execute("SELECT v FROM settings WHERE owner=? AND k=?", (owner, k)).fetchone(); c.close()
+    return r["v"] if r else d
+
+
+def _oput(owner, k, v):
+    c = db(); c.execute("REPLACE INTO settings VALUES(?,?,?)", (owner, k, str(v))); c.commit(); c.close()
+
+
+def owner_fj_ch(owner):
+    return (_oset(owner, "fj_ch") or "").strip()
+
+
+def owner_fj_on(owner):
+    return bool(owner_fj_ch(owner)) and _oset(owner, "fj_on") == "1"
+
+
+def owner_fj_link(ch, owner=None):
+    lk = (_oset(owner, "fj_link") if owner else "").strip()
+    if lk:
+        return lk
+    if ch.startswith("@"):
+        return "https://t.me/" + ch.lstrip("@")
+    return ""
+
+
+def owner_fj_check(owner, uid):
+    """('ok'|'no'|'error', detail) for one owner's customer against that owner's own channel."""
+    ch = owner_fj_ch(owner)
+    if not ch or not owner_fj_on(owner):
+        return "ok", ""
+    try:
+        if is_admin(uid) or int(uid) == int(owner):
+            return "ok", ""
+    except Exception:
+        pass
+    k = ("ofj", ch, uid)
+    if _FCACHE.get(k, 0) > time.time():
+        return "ok", ""
+    r = api("getChatMember", chat_id=ch, user_id=uid)
+    if not r.get("ok"):
+        return "error", (r.get("description") or "مفيش رد من تيليجرام")
+    st = ((r.get("result") or {}).get("status") or "")
+    if st in ("member", "administrator", "creator", "restricted"):
+        _FCACHE[k] = time.time() + 120
+        return "ok", st
+    return "no", st
+
+
+def owner_fj_prompt(owner, uid, chat=None, bc=None, reply_to=None):
+    """The owner's own forced join, shown only to that owner's customers."""
+    state, detail = owner_fj_check(owner, uid)
+    if state == "ok":
+        return False
+    target = chat or uid
+    ch = owner_fj_ch(owner)
+    if state == "error":
+        k = ("ofjw", ch)
+        if _FNOTICE.get(k, 0) < time.time():
+            _FNOTICE[k] = time.time() + 600
+            send(owner, "⚠️ التحقق من الاشتراك في قناتك فشل: " + detail +
+                 "\nاتأكد إن البوت أدمن في القناة، وإن اليوزر أو الـ ID صح.")
+        return True
+    kb = []
+    lk = owner_fj_link(ch, owner)
+    if lk:
+        kb.append([{"text": (_oset(owner, "fj_label") or "اشترك في القناة"), "url": lk}])
+    kb.append([btn("✅ اشتركت", "fchk", "success")])
+    send(target, "يجب الاشتراك في القناة أولًا.", kb, bc, reply_to=reply_to)
+    return True
+
+
+def myfj_view(owner):
+    """The owner's own forced-join screen: his channel, only for his own customers."""
+    ch = owner_fj_ch(owner)
+    on = owner_fj_on(owner)
+    t = "📌 اشتراك إجباري لقناتي\n"
+    if not ch:
+        t += "القناة: غير محددة\nالحالة: مقفول — عملاؤك مش بيتقفل عليهم."
+    else:
+        t += "القناة: " + ch
+        t += "\nالحالة: " + ("مفعّل ✅" if on else "مقفول ❌")
+        t += "\nالاسم اللي في الزرار: «" + (_oset(owner, "fj_label") or "اشترك في القناة") + "»"
+        t += "\nلينك الاشتراك: " + (owner_fj_link(ch, owner) or "⚠️ مفيش لينك — استخدم @username للقناة")
+    t += ("\n\nده بيتطبق على عملائك إنت بس، في شاتات البزنس، ومش بيأثر على أي حساب تاني.\n"
+          "البوت لازم يكون أدمن في قناتك عشان يعرف مين مشترك.")
+    kb = [[btn("✏️ تحديد القناة", "fj:setch", "primary")]]
+    if ch:
+        kb.append([btn("🟢 إيقافه" if on else "🔴 تفعيله", "fj:on", "danger" if on else "success")])
+        kb.append([btn("✏️ اسم الزرار", "fj:setlabel", "primary")])
+        kb.append([btn("🧪 اختبار التحقق", "fj:test", "primary")])
+        kb.append([btn("❌ مسح القناة", "fj:clr", "danger")])
+    kb.append([btn("↩️ رجوع", "home", "primary")])
+    return t, kb
+
+
 def forced_probe(uid):
     """Ask Telegram for this user's status in the configured channel: ('ok'|'error', status or error text)."""
     ch = gget("forced_ch")
@@ -1593,7 +1712,7 @@ def is_forced_ok(uid):
     return forced_check(uid)[0] == "ok"
 
 
-def forced_prompt(uid, chat=None, bc=None):
+def forced_prompt(uid, chat=None, bc=None, reply_to=None):
     """If the user must join the channel first, send the prompt and return True. Never lets a failed check through.
     chat/bc let the customer path answer inside the business chat."""
     state, detail = forced_check(uid)
@@ -1602,9 +1721,9 @@ def forced_prompt(uid, chat=None, bc=None):
     target = chat or uid
     if state == "error":
         forced_warn_admin(detail)
-        send(target, "مش قادر أتأكد من اشتراكك في القناة دلوقتي.\nجرّب تاني بعد شوية أو كلّم المطور.", None, bc)
+        send(target, "مش قادر أتأكد من اشتراكك في القناة دلوقتي.\nجرّب تاني بعد شوية أو كلّم المطور.", None, bc, reply_to=reply_to)
         return True
-    send(target, "يجب الاشتراك في القناة أولًا.", forced_kb(), bc)
+    send(target, "يجب الاشتراك في القناة أولًا.", forced_kb(), bc, reply_to=reply_to)
     return True
 
 
@@ -1813,6 +1932,11 @@ def show(chat, mid, key):
             return api("deleteMessage", chat_id=chat, message_id=mid)
         t, kb = link_view()
         return edit(chat, mid, t, kb, parse="HTML")
+    if key == "myfj":
+        if not owner_exists(OWN()):
+            return edit(chat, mid, "⛔ مش مسموحلك.", BACK)
+        t, kb = myfj_view(OWN())
+        return edit(chat, mid, t, kb)
     if key == "freedays":
         if not is_admin(OWN()):
             return edit(chat, mid, "⛔ مش مسموحلك.", BACK)
@@ -1916,6 +2040,12 @@ def handle_callback(cb):
         if ch_now:
             _FCACHE.pop((ch_now, uid), None)
         state, detail = forced_check(uid)
+        if state != "ok" and CTX.owner and CTX.owner != uid:
+            _o = get_ctx(uid) or CTX.owner
+            if _o:
+                _st2, _d2 = owner_fj_check(_o, uid)
+                if _st2 == "ok":
+                    state = "ok"
         if state == "ok":
             c = db(); c.execute("INSERT OR IGNORE INTO owners VALUES(?,?,?)", (uid, cb["from"].get("first_name", ""), int(time.time()))); c.commit(); c.close()
             set_state(uid, None)
@@ -1924,6 +2054,39 @@ def handle_callback(cb):
             forced_warn_admin(detail)
             return send(uid, "مش قادر أتأكد من اشتراكك دلوقتي.\nجرّب تاني بعد شوية أو كلّم المطور.")
         return send(uid, "لسه مشتركش في القناة.", forced_kb())
+    if (cb.get("data") or "").startswith("fj:"):
+        if not owner_exists(uid):
+            return
+        CTX.owner = uid
+        _p = cb["data"].split(":")
+        if _p[1] == "on":
+            _oput(uid, "fj_on", "0" if _oset(uid, "fj_on") == "1" else "1")
+            _FCACHE.clear()
+            return show(chat, mid, "myfj")
+        if _p[1] == "clr":
+            for _k in ("fj_ch", "fj_title", "fj_link"):
+                _oput(uid, _k, "")
+            _oput(uid, "fj_on", "0")
+            _FCACHE.clear()
+            return show(chat, mid, "myfj")
+        if _p[1] == "setch":
+            set_state(uid, "fj:ch")
+            return edit(chat, mid, "ابعت يوزر قناتك (مثال @mychannel) أو رقمها (للقناة الخاصة).\n"
+                                   "لازم تكون أدمن فيها، والبوت كمان أدمن.", BACK)
+        if _p[1] == "setlabel":
+            set_state(uid, "fj:label")
+            return edit(chat, mid, "ابعت الاسم اللي هيظهر في زرار الاشتراك (مثال: قناتي).\n"
+                                   "لو مش عايز، ابعت - وهيستخدم الاسم الافتراضي.", BACK)
+        if _p[1] == "test":
+            _ch = owner_fj_ch(uid)
+            if not _ch:
+                return show(chat, mid, "myfj")
+            _r = api("getChatMember", chat_id=_ch, user_id=uid)
+            _t = ("✅ البوت قادر يتحقق من القناة." if _r.get("ok")
+                  else "⚠️ مش قادر أتحقق من القناة: " + (_r.get("description") or "مفيش رد من تيليجرام") +
+                       "\nاتأكد إن البوت أدمن فيها.")
+            return edit(chat, mid, _t, [[btn("↩️ اشتراك إجباري لقناتي", "m:myfj", "primary")]])
+        return
     if cb.get("data") == "st":
         return start_flow(uid, cb.get("from") or {})
     if forced_prompt(uid):
@@ -2210,6 +2373,38 @@ def handle_admin_text(m):
         set_state(uid, None)
         send(uid, "✅ تم الحفظ.\nجهة اتصال المطور: " + dev_contact() + "\nالزرار هيستخدم: " + dev_link())
         home(uid); return True
+    if st == "fj:ch":
+        if not owner_exists(uid):
+            set_state(uid, None); return True
+        ch = text.strip()
+        g_ = api("getChat", chat_id=ch)
+        if not g_.get("ok"):
+            send(uid, "⚠️ مش قادر أوصل للقناة دي. اتأكد إن اليوزر أو الـ ID صح وإن البوت عضو أو أدمن فيها، وجرّب تاني:")
+            return True
+        if not owner_admin_of(ch, uid):
+            send(uid, "لازم تكون أدمن في القناة والبوت كمان أدمن فيها.")
+            return True
+        res = g_.get("result") or {}
+        lk = ("https://t.me/" + res["username"]) if res.get("username") else (res.get("invite_link") or "")
+        _oput(uid, "fj_ch", ch)
+        _oput(uid, "fj_title", (res.get("title") or "").strip())
+        _oput(uid, "fj_link", lk)
+        _oput(uid, "fj_on", "1")
+        _FCACHE.clear(); _FNOTICE.clear()
+        set_state(uid, None)
+        send(uid, "✅ قناتك اتحددت: «" + ((res.get("title") or ch)) + "»" +
+             ((" (@" + res["username"] + ")") if res.get("username") else "") +
+             "\n\nالاشتراك الإجباري اتفعّل على عملائك إنت بس." +
+             ("\nلينك الاشتراك: " + lk if lk else "\n⚠️ مفيش لينك للقناة — استخدم @username عشان الزرار يشتغل."))
+        return True
+    if st == "fj:label":
+        if not owner_exists(uid):
+            set_state(uid, None); return True
+        v = text.strip()
+        _oput(uid, "fj_label", "" if v in ("-", "—") else v[:40])
+        set_state(uid, None)
+        send(uid, "✅ الاسم اللي هيظهر في الزرار: «" + (_oset(uid, "fj_label") or "اشترك في القناة") + "»")
+        return True
     if st == "set:gforced":
         if not is_admin(uid):
             set_state(uid, None); return True
@@ -2462,8 +2657,8 @@ def customer_flow(owner, m, start=False):
     if is_muted(uid) or is_banned(uid):
         return
     if start:
-        send(uid, welcome_text(u))
-        return home(uid)
+        send(uid, welcome_text(u), reply_to=m.get("message_id"))
+        return home(uid, reply_to=m.get("message_id"))
     if text.startswith("/game"):
         return api("sendDice", chat_id=uid, emoji="🎲")
     customer_cmds(uid, text)
@@ -2502,7 +2697,7 @@ def handle_message(m):
                     mute_add(owner, tgt)
                     _line = "تم كتمه"
                 api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
-                send_note(chat["id"], _line)
+                send_note(chat["id"], _line, reply_to=m["message_id"])
             return
         if g_banned(uid):
             api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
@@ -2521,10 +2716,10 @@ def handle_message(m):
                 if _n > WARN_LIMIT:
                     mute_add(owner, uid)
                 else:
-                    send_warn(chat["id"], _n)
+                    send_warn(chat["id"], _n, reply_to=m["message_id"])
         conv = cur_reply(text)
         if conv:
-            send_curmsgs(chat["id"], conv)
+            send_curmsgs(chat["id"], conv, reply_to=m["message_id"])
         return
     if chat["type"] != "private" or not uid:
         return
@@ -2558,7 +2753,7 @@ def handle_message(m):
         set_ctx(uid, int(parts[1]))
         return customer_flow(int(parts[1]), m, start=True)
     if cmd in ("/start", "/admin", "/panel"):
-        return start_flow(uid, u)
+        return start_flow(uid, u, reply_to=m.get("message_id"))
     if get_state(uid) and not closed_msg(uid):
         CTX.owner = uid
         if handle_admin_text(m):
@@ -2582,11 +2777,11 @@ def handle_message(m):
         return send(uid, cmf, SUPPORT_KB)
     conv = cur_reply(text)
     if conv:
-        return send_curmsgs(uid, conv)
+        return send_curmsgs(uid, conv, reply_to=m.get("message_id"))
     if is_admin(uid):
         return send(uid, "اضغط /start عشان تفتح لوحة التحكم.")
     CTX.owner = uid
-    return send(uid, "اختر من القائمة 👆", main_kb(uid))
+    return send(uid, "اختر من القائمة 👆", main_kb(uid), reply_to=m.get("message_id"))
 
 
 def handle_business_connection(bcn):
@@ -2646,7 +2841,7 @@ def handle_business_message(m, edited=False):
                 mute_add(owner, chat)
                 _line = "تم كتمه"
             api("deleteBusinessMessages", business_connection_id=bc, message_ids=[m["message_id"]])
-            send_note(chat, _line, bc=bc)
+            send_note(chat, _line, bc=bc, reply_to=m["message_id"])
         return
     if edited:
         old = c.execute("SELECT text FROM bmsgs WHERE bc=? AND chat=? AND mid=?", (bc, chat, m["message_id"])).fetchone()
@@ -2662,7 +2857,10 @@ def handle_business_message(m, edited=False):
     if g_banned(uid):
         api("deleteBusinessMessages", business_connection_id=bc, message_ids=[m["message_id"]])
         return
-    if owner == ADMIN_ID and forced_prompt(uid, chat=chat, bc=bc):
+    if owner == ADMIN_ID:
+        if forced_prompt(uid, chat=chat, bc=bc, reply_to=m["message_id"]):
+            return
+    elif owner_fj_prompt(owner, uid, chat=chat, bc=bc, reply_to=m["message_id"]):
         return
     new = register(owner, u)
     if is_muted(uid) or is_banned(uid):
@@ -2675,12 +2873,12 @@ def handle_business_message(m, edited=False):
         if _n > WARN_LIMIT:
             mute_add(owner, uid)
         else:
-            send_warn(chat, _n, bc=bc)
+            send_warn(chat, _n, bc=bc, reply_to=m["message_id"])
         return
     if new:
-        send(chat, welcome_text(u), bc=bc)
+        send(chat, welcome_text(u), bc=bc, reply_to=m["message_id"])
         return
-    customer_cmds(uid, text, bc=bc, chat=chat)
+    customer_cmds(uid, text, bc=bc, chat=chat, reply_to=m["message_id"])
 
 
 def handle_deleted_business(d):
