@@ -1113,13 +1113,17 @@ def send_curmsgs(to, msgs, bc=None):
     return r
 
 
-def send_warn(chat, n, bc=None):
-    """The violation warning, in the same quote-block style as the currency output, with a plain fallback."""
-    line = "تحذير: عدم إرسال رسائل ممنوعة. تحذير " + str(n)
+def send_note(chat, line, bc=None):
+    """One line in the same quote-block style as the currency output, with a plain fallback."""
     r = send(chat, cur_html([line]), bc=bc, parse="HTML")
     if not (isinstance(r, dict) and r.get("ok")):
         r = send(chat, CUR_ARROW + " " + line, bc=bc)
     return r
+
+
+def send_warn(chat, n, bc=None):
+    """The violation warning in the quote-block style."""
+    return send_note(chat, "تحذير: عدم إرسال رسائل ممنوعة. تحذير " + str(n), bc=bc)
 
 
 def handle_inline(q):
@@ -1935,6 +1939,8 @@ def handle_callback(cb):
         _, key, i = d.split(":")
         c = db(); row = c.execute("SELECT kind,k FROM items WHERE id=? AND owner=?", (int(i), OWN())).fetchone(); c.close()
         c = db(); c.execute("DELETE FROM items WHERE id=? AND owner=?", (int(i), OWN())); c.commit(); c.close()
+        if row and row["kind"] in ("muted", "gmute"):
+            send_note(uid, "تم فك الكتم")
         if row and row["kind"] == "reply":
             item_del("rbtn", row["k"]); item_del("rstk", row["k"])
         return show_list(chat, mid, key)
@@ -2200,7 +2206,10 @@ def handle_admin_text(m):
             w = w.strip()
             if w:
                 c.execute("INSERT OR IGNORE INTO items(owner,kind,k,v) VALUES(?,?,?,?)", (OWN(), kind, w.lower() if kind == "banned" else w, ""))
-        c.commit(); c.close(); set_state(uid, None); send(uid, "✅ تم الحفظ."); home(uid); return True
+        c.commit(); c.close(); set_state(uid, None)
+        if kind in ("muted", "gmute"):
+            send_note(uid, "تم كتمه"); home(uid); return True
+        send(uid, "✅ تم الحفظ."); home(uid); return True
     if st.startswith("addv:"):
         _, key, k = st.split(":", 2)
         kind = KINDS[key][0]
@@ -2364,12 +2373,12 @@ def handle_message(m):
                 _nm = uname_of(owner, tgt, (rep_.get("from") or {}).get("first_name", ""))
                 if _t in UNMUTE_WORDS:
                     mute_del(owner, tgt)
-                    _msg = "✅ تم فك الكتم عن " + _nm + " (" + str(tgt) + ")"
+                    _line = "تم فك الكتم"
                 else:
                     mute_add(owner, tgt)
-                    _msg = "✅ تم كتم " + _nm + " (" + str(tgt) + ")"
+                    _line = "تم كتمه"
                 api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
-                send(owner, _msg)
+                send_note(chat["id"], _line)
             return
         if g_banned(uid):
             api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
@@ -2505,15 +2514,14 @@ def handle_business_message(m, edited=False):
             return
         if _t in MUTE_WORDS or _t in UNMUTE_WORDS:
             print("[biz] mute command from the owner", flush=True)
-            _nm = uname_of(owner, chat)
             if _t in UNMUTE_WORDS:
                 mute_del(owner, chat)
-                _msg = "✅ تم فك الكتم عن " + _nm + " (" + str(chat) + ")"
+                _line = "تم فك الكتم"
             else:
                 mute_add(owner, chat)
-                _msg = "✅ تم كتم " + _nm + " (" + str(chat) + ")"
+                _line = "تم كتمه"
             api("deleteBusinessMessages", business_connection_id=bc, message_ids=[m["message_id"]])
-            send(owner, _msg)
+            send_note(chat, _line, bc=bc)
         return
     if edited:
         old = c.execute("SELECT text FROM bmsgs WHERE bc=? AND chat=? AND mid=?", (bc, chat, m["message_id"])).fetchone()
