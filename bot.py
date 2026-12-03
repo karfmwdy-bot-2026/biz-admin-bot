@@ -185,7 +185,7 @@ def get_state(uid):
 # (key, label, default style). Rows are listed right button first (RTL).
 MENU = [
     [("toggle", "التعطيل والتفعيل", "danger"), ("forced", "الإشتراك الإجباري", "primary")],
-    [("myfj", "اشتراك إجباري لقناتي أو جروبي", "primary")],
+    [("myfj", "اشتراك إجباري للقناة", "primary")],
     [("banned", "الكلمات الممنوعة", "primary"), ("replies", "إدارة الردود", "primary")],
     [("calc", "الآلة الحاسبة", "primary"), ("cmds", "تخصيص الأوامر", "primary")],
     [("cur", "تحويل العملات", "primary")],
@@ -1628,7 +1628,7 @@ def owner_fj_prompt(owner, uid, chat=None, bc=None, reply_to=None):
     if lk:
         kb.append([{"text": (_oset(owner, "fj_label") or "اشترك في القناة"), "url": lk}])
     kb.append([btn("✅ اشتركت", "fchk", "success")])
-    send(target, "يجب الاشتراك أولًا.", kb, bc, reply_to=reply_to)
+    send(target, "يجب الاشتراك في القناة أولًا.", kb, bc, reply_to=reply_to)
     return True
 
 
@@ -1636,22 +1636,22 @@ def myfj_view(owner):
     """The owner's own forced-join screen: his channel, only for his own customers."""
     ch = owner_fj_ch(owner)
     on = owner_fj_on(owner)
-    t = "📌 اشتراك إجباري لقناتي أو جروبي\n"
+    t = "📌 اشتراك إجباري للقناة\n"
     if not ch:
-        t += "القناة أو الجروب: غير محددة\nالحالة: مقفول — عملاؤك مش بيتقفل عليهم."
+        t += "القناة: غير محددة\nالحالة: مقفول — عملاؤك مش بيتقفل عليهم."
     else:
-        t += "القناة أو الجروب: " + ch
+        t += "القناة: " + ch
         t += "\nالحالة: " + ("مفعّل ✅" if on else "مقفول ❌")
         t += "\nالاسم اللي في الزرار: «" + (_oset(owner, "fj_label") or "اشترك في القناة") + "»"
         t += "\nلينك الاشتراك: " + (owner_fj_link(ch, owner) or "⚠️ مفيش لينك — استخدم @username للقناة")
     t += ("\n\nده بيتطبق على عملائك إنت بس، في شاتات البزنس، ومش بيأثر على أي حساب تاني.\n"
-          "البوت لازم يكون أدمن في قناتك أو جروبك عشان يعرف مين مشترك.")
-    kb = [[btn("✏️ تحديد القناة أو الجروب", "fj:setch", "primary")]]
+          "البوت لازم يكون أدمن في قناتك عشان يعرف مين مشترك.")
+    kb = [[btn("✏️ تحديد القناة", "fj:setch", "primary")]]
     if ch:
         kb.append([btn("🟢 إيقافه" if on else "🔴 تفعيله", "fj:on", "danger" if on else "success")])
         kb.append([btn("✏️ اسم الزرار", "fj:setlabel", "primary")])
         kb.append([btn("🧪 اختبار التحقق", "fj:test", "primary")])
-        kb.append([btn("❌ مسح القناة أو الجروب", "fj:clr", "danger")])
+        kb.append([btn("❌ مسح القناة", "fj:clr", "danger")])
     kb.append([btn("↩️ رجوع", "home", "primary")])
     return t, kb
 
@@ -2071,8 +2071,8 @@ def handle_callback(cb):
             return show(chat, mid, "myfj")
         if _p[1] == "setch":
             set_state(uid, "fj:ch")
-            return edit(chat, mid, "ابعت يوزر قناتك أو جروبك (مثال @mychannel) أو رقمه (للخاص).\n"
-                                   "لازم تكون أدمن فيه، والبوت كمان أدمن.", BACK)
+            return edit(chat, mid, "ابعت يوزر قناتك (مثال @mychannel) أو رقمها (للقناة الخاصة).\n"
+                                   "لازم تكون أدمن فيها، والبوت كمان أدمن.", BACK)
         if _p[1] == "setlabel":
             set_state(uid, "fj:label")
             return edit(chat, mid, "ابعت الاسم اللي هيظهر في زرار الاشتراك (مثال: قناتي).\n"
@@ -2392,7 +2392,7 @@ def handle_admin_text(m):
         _oput(uid, "fj_on", "1")
         _FCACHE.clear(); _FNOTICE.clear()
         set_state(uid, None)
-        send(uid, "✅ القناة أو الجروب اتحدد: «" + ((res.get("title") or ch)) + "»" +
+        send(uid, "✅ القناة اتحددت: «" + ((res.get("title") or ch)) + "»" +
              ((" (@" + res["username"] + ")") if res.get("username") else "") +
              "\n\nالاشتراك الإجباري اتفعّل على عملائك إنت بس." +
              ("\nلينك الاشتراك: " + lk if lk else "\n⚠️ مفيش لينك للقناة — استخدم @username عشان الزرار يشتغل."))
