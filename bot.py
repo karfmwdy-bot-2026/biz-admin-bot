@@ -138,7 +138,11 @@ def send(chat, text, kb=None, bc=None, parse=None):
         p["business_connection_id"] = bc
     if parse:
         p["parse_mode"] = parse
-    return api("sendMessage", **p)
+    r = api("sendMessage", **p)
+    if kb and not r.get("ok") and _kb_has_icon(kb):
+        p["reply_markup"] = {"inline_keyboard": _kb_plain(kb)}
+        r = api("sendMessage", **p)
+    return r
 
 
 def edit(chat, mid, text, kb=None, parse=None):
@@ -147,7 +151,11 @@ def edit(chat, mid, text, kb=None, parse=None):
         p["parse_mode"] = parse
     if kb:
         p["reply_markup"] = {"inline_keyboard": kb}
-    return api("editMessageText", **p)
+    r = api("editMessageText", **p)
+    if kb and not r.get("ok") and _kb_has_icon(kb):
+        p["reply_markup"] = {"inline_keyboard": _kb_plain(kb)}
+        r = api("editMessageText", **p)
+    return r
 
 
 def set_state(uid, st):
@@ -202,6 +210,51 @@ def btn(text, data, style=None):
     return b
 
 
+def _kb_has_icon(kb):
+    for row in kb or []:
+        for b in row:
+            if isinstance(b, dict) and b.get("icon_custom_emoji_id"):
+                return True
+    return False
+
+
+def _kb_plain(kb):
+    """The same keyboard with the custom emoji dropped and the plain speaker put back in the text."""
+    out = []
+    for row in kb or []:
+        r = []
+        for b in row:
+            nb = dict(b)
+            if nb.pop("icon_custom_emoji_id", None):
+                t = nb.get("text", "")
+                for mark in (" ✅", " ❌"):
+                    if t.endswith(mark):
+                        nb["text"] = t[:-len(mark)] + ICON + mark
+                        break
+                else:
+                    nb["text"] = t + ICON
+            r.append(nb)
+        out.append(r)
+    return out
+
+
+def btn_icon_id():
+    """The custom emoji the admin saved for the menu buttons, or "" when none is stored."""
+    v = (gget("btn_icon", "") or "").strip()
+    return v if v.isdigit() else ""
+
+
+def menu_btn(text, data, style=None, after=""):
+    """A menu row button: the saved custom emoji as its icon, else the plain speaker in the label."""
+    iid = btn_icon_id()
+    b = {"text": (text + after) if iid else (text + ICON + after), "callback_data": data}
+    if iid:
+        b["icon_custom_emoji_id"] = iid
+    if style:
+        b["style"] = style
+    return b
+
+
 def main_kb(viewer=None):
     """Admin rows are decided by who is looking at the menu, not by whose account is open."""
     who = OWN() if viewer is None else viewer
@@ -213,13 +266,18 @@ def main_kb(viewer=None):
         for key, label, st in row:
             if key in ("forced", "toggle", "acct") and not is_admin(who):
                 continue
-            t = label + ICON
+            t = label
+            after = ""
             if key == "forced":
-                t = label + ICON + (" ✅" if gget("forced_ch") else " ❌")
+                after = " ✅" if gget("forced_ch") else " ❌"
             if key == "dev":
-                r.append({"text": t, "url": dev_link()})
+                iid = btn_icon_id()
+                b = {"text": t if iid else t + ICON, "url": dev_link()}
+                if iid:
+                    b["icon_custom_emoji_id"] = iid
+                r.append(b)
                 continue
-            r.append(btn(t, "m:" + key, style_of(key, st)))
+            r.append(menu_btn(t, "m:" + key, style_of(key, st), after))
         if r:
             kb.append(r)
     return kb
@@ -481,20 +539,39 @@ def sub_left_text(end):
     return "%d ساعة" % max(1, -(-left // 3600))
 
 
+def sub_state_text(uid):
+    """The account's own state in one line: ignores the global switch and free days."""
+    raw_st, raw_end = sub_raw(uid)
+    left = raw_end - time.time()
+    if raw_st == "admin":
+        return "إنت الأدمن، مفيش اشتراك عليك."
+    if raw_st == "sub":
+        return "اشتراكك شغال - باقي %d يوم (ينتهي %s)." % (max(1, -(-int(left) // 86400)), fmt_ts(raw_end))
+    if raw_st == "trial":
+        return "تجربة مجانية - باقي %d ساعة (تنتهي %s)." % (max(1, -(-int(left) // 3600)), fmt_ts(raw_end))
+    if raw_st == "expired":
+        return "اشتراكك انتهى. تواصل مع المطور لتجديده."
+    return "مفيش اشتراك مسجل عليك."
+
+
 def sub_line(uid):
+    """Header line: always the real remaining days, with a free-day note added when today is free."""
     st, end = sub_info(uid)
-    left = end - time.time()
-    if st == "admin":
-        return "الصلاحية: أدمن (بدون انتهاء) 💎"
     if st == "free":
         return "الصلاحية: مجاني 💎"
+    raw_st, raw_end = sub_raw(uid)
+    left = raw_end - time.time()
+    if raw_st == "admin":
+        return "الصلاحية: أدمن (بدون انتهاء) 💎"
+    if raw_st == "sub":
+        line = "الصلاحية: مشترك - باقي %d يوم 💎" % max(1, -(-int(left) // 86400))
+    elif raw_st == "trial":
+        line = "الصلاحية: تجربة مجانية - باقي %d ساعة 💎" % max(1, -(-int(left) // 3600))
+    else:
+        line = "الصلاحية: منتهية 💎"
     if st == "freeday":
-        return "الصلاحية: يوم مجاني 💎"
-    if st == "sub":
-        return "الصلاحية: مشترك - باقي %d يوم 💎" % max(1, -(-int(left) // 86400))
-    if st == "trial":
-        return "الصلاحية: تجربة مجانية - باقي %d ساعة 💎" % max(1, -(-int(left) // 3600))
-    return "الصلاحية: منتهية 💎"
+        line += " · النهاردة يوم مجاني 🎁"
+    return line
 
 
 def fmt_ts(ts):
@@ -520,8 +597,13 @@ def sub_user_label(r):
 def sub_card(uid):
     c = db(); r = c.execute("SELECT * FROM subs WHERE uid=?", (uid,)).fetchone(); c.close()
     st, end = sub_info(uid)
-    name = {"sub": "مشترك", "trial": "تجربة مجانية", "expired": "منتهي", "none": "-", "admin": "أدمن", "free": "مجاني", "freeday": "يوم مجاني"}[st]
     raw_st, raw_end = sub_raw(uid)
+    if st == "free":
+        name = "مجاني"
+    else:
+        name = {"sub": "مشترك", "trial": "تجربة مجانية", "expired": "منتهي", "none": "-", "admin": "أدمن"}[raw_st]
+        if st == "freeday":
+            name += " · 🎁 يوم مجاني"
     lines = ["👤 " + sub_user_label(r), "الحالة: " + name]
     act = sub_act_ts(r)
     trial_start = max(int(r["first"] or 0), sub_mode_ts())
@@ -1623,18 +1705,9 @@ def show(chat, mid, key):
         if not sub_mode_on():
             return edit(chat, mid, "💎 الاشتراك\nالبوت مجاني دلوقتي: مفيش تجربة ولا صلاحية بتنتهي، استخدمه براحتك.", BACK)
         st, end = sub_info(OWN())
+        body = sub_state_text(OWN())
         if st == "freeday":
-            return edit(chat, mid, "💎 الاشتراك\nالنهاردة يوم مجاني 🎁 — استخدم البوت عادي، ومفيش خصم من التجربة ولا من الاشتراك.", BACK)
-        if st == "admin":
-            body = "إنت الأدمن، مفيش اشتراك عليك."
-        elif st == "sub":
-            body = "اشتراكك شغال - باقي %d يوم (ينتهي %s)." % (max(1, -(-int(end - time.time()) // 86400)), fmt_ts(end))
-        elif st == "trial":
-            body = "تجربة مجانية - باقي %d ساعة (تنتهي %s)." % (max(1, -(-int(end - time.time()) // 3600)), fmt_ts(end))
-        elif st == "expired":
-            body = "اشتراكك انتهى. تواصل مع المطور لتجديده."
-        else:
-            body = "مفيش اشتراك مسجل عليك."
+            body += "\n\n🎁 النهاردة يوم مجاني — الدخول مفتوح للكل والعدّاد واقف، واشتراكك زي ما هو."
         return edit(chat, mid, "💎 الاشتراك\n" + body + "\n\n" + sub_dev_block(),
                     [[{"text": dev_label(), "url": dev_link()}], [btn("⬅️ رجوع", "home", "primary")]])
     if key == "games":
@@ -2312,6 +2385,13 @@ def handle_message(m):
     print("[msg] private from", uid, flush=True)
     if g_banned(uid) or g_muted(uid):
         return
+    if is_admin(uid) and not get_state(uid):
+        _ids = [e.get("custom_emoji_id") for e in ((m.get("entities") or []) + (m.get("caption_entities") or []))
+                if e.get("type") == "custom_emoji" and e.get("custom_emoji_id")]
+        if _ids:
+            gput("btn_icon", _ids[0])
+            return send(uid, "🆔 " + _ids[0] +
+                        "\n\n✅ تم الحفظ كأيقونة أزرار القائمة. ابعت إيموجي تاني لو عايز تغيّرها.")
     if get_state(uid) == "support:msg" and text.strip() and not text.strip().startswith("/"):
         res, rid = submit_report(uid, u, text)
         set_state(uid, None)
