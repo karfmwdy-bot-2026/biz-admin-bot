@@ -181,6 +181,7 @@ MENU = [
     [("wipe", "مسح رسائل العملاء", "danger"), ("auto", "النشر التلقائي", "primary")],
     [("colors", "تلوين الأزرار", "primary")],
     [("support", "لحل مشكلتك", "primary")],
+    [("dev", "💬 المطور", "primary")],
     [("admin", "لوحة الأدمن", "primary")],
 ]
 STYLES = ["primary", "success", "danger", ""]
@@ -215,6 +216,9 @@ def main_kb(viewer=None):
             t = label + ICON
             if key == "forced":
                 t = label + ICON + (" ✅" if gget("forced_ch") else " ❌")
+            if key == "dev":
+                r.append({"text": t, "url": dev_link()})
+                continue
             r.append(btn(t, "m:" + key, style_of(key, st)))
         if r:
             kb.append(r)
@@ -1658,7 +1662,7 @@ def show(chat, mid, key):
         kb = []
         for row in MENU:
             for k, label, st in row:
-                if k == "colors":
+                if k in ("colors", "dev"):
                     continue
                 cur = sty.get(k, st)
                 kb.append([btn(f"{label}: {STYLE_NAME[cur]}", "col:" + k, cur or None)])
