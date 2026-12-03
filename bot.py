@@ -2461,8 +2461,6 @@ def customer_flow(owner, m, start=False):
         return
     if is_muted(uid) or is_banned(uid):
         return
-    if forced_prompt(uid):
-        return
     if start:
         send(uid, welcome_text(u))
         return home(uid)
@@ -2664,7 +2662,7 @@ def handle_business_message(m, edited=False):
     if g_banned(uid):
         api("deleteBusinessMessages", business_connection_id=bc, message_ids=[m["message_id"]])
         return
-    if forced_prompt(uid, chat=chat, bc=bc):
+    if owner == ADMIN_ID and forced_prompt(uid, chat=chat, bc=bc):
         return
     new = register(owner, u)
     if is_muted(uid) or is_banned(uid):
