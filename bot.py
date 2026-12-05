@@ -1419,20 +1419,24 @@ def chat_wipe_ids(bc, chat_id, skip=None, cmd_mid=None, depth=WIPE_DEPTH):
     skip = set(x for x in (skip or ()) if x)
     c = db(); rows = c.execute("SELECT mid FROM bmsgs WHERE bc=? AND chat=?", (bc, chat_id)).fetchall(); c.close()
     ids = set(r["mid"] for r in rows if r["mid"])
+    KNOWN_WIPE[(bc, chat_id)] = set(i for i in ids if i not in skip)  # messages we know really existed
     if cmd_mid:
         ids.update(range(max(1, cmd_mid - depth), cmd_mid))
     c = db(); c.execute("DELETE FROM bmsgs WHERE bc=? AND chat=?", (bc, chat_id)); c.commit(); c.close()
-    return sorted((i for i in ids if i not in skip), reverse=True)
+    return sorted(i for i in ids if i not in skip)
 
 
 def chat_wipe(bc, ids):
-    """Send the deletions. (accepted, failed) - accepted means Telegram took the call, not that the
+    """Send the deletions oldest first, so the first messages of the chat are tried before the call
+    budget can run out. (accepted, failed) - accepted means Telegram took the call, not that the
     messages are gone, so the count is only reported from the confirmation Telegram sends back."""
     done = failed = 0
-    budget = [60]
-    for i in range(0, len(ids), 100):
+    budget = [150]
+    for n, i in enumerate(range(0, len(ids), 100)):
         d, f = del_batch(bc, ids[i:i + 100], budget)
         done += d; failed += f
+        if n % 5 == 4:
+            time.sleep(0.05)  # stay clear of Telegram's rate limit
         if budget[0] <= 0:
             failed += max(0, len(ids) - (i + 100))
             break
@@ -1444,7 +1448,10 @@ WIPE_NO_RIGHT = ("\u26a0\ufe0f البوت مش معاه صلاحية حذف رس
                  "فعّل «حذف الرسائل» للبوت في إعدادات البوت للأعمال في تيليجرام، وبعدين جرّب تاني.")
 WIPE_UNCONFIRMED = ("\u26a0\ufe0f بعت طلب المسح لتيليجرام ومفيش تأكيد إن الرسائل اتمسحت.\n"
                     "لو الرسائل لسه ظاهرة عندك، فعّل «حذف الرسائل» للبوت في إعدادات البوت للأعمال.")
+WIPE_LEFT = ("\u26a0\ufe0f اللي لسه ظاهر: تيليجرام نفسه مش بيسمح لأي بوت يمسح رسالة أقدم من 48 ساعة، "
+             "واللي البوت مش شايفه في الشات مش بيقدر يمسحه.")
 PENDING_WIPE = {}  # (bc, chat) -> what we asked to delete, until Telegram confirms
+KNOWN_WIPE = {}  # (bc, chat) -> the ids we know really existed
 
 
 def msg_id(r):
@@ -1470,7 +1477,8 @@ def person_label(owner, uid):
 def wipe_watch(bc, chat, ids, owner, mid):
     """Wait for Telegram's confirmation, then say what really went."""
     PENDING_WIPE[(bc, chat)] = {"ids": set(ids), "owner": owner, "mid": mid, "ts": int(time.time()),
-                                "got": set(), "who": person_label(owner, chat)}
+                                "got": set(), "who": person_label(owner, chat),
+                                "known": KNOWN_WIPE.pop((bc, chat), set())}
     threading.Thread(target=wipe_finish, args=(bc, chat), daemon=True).start()
 
 
@@ -1480,7 +1488,12 @@ def wipe_finish(bc, chat):
     if not p:
         return
     got = p.get("got") or set()
-    txt = ("\u2705 اتمسح " + str(len(got)) + " رسالة من شات " + (p.get("who") or str(chat))) if got else WIPE_UNCONFIRMED
+    if got:
+        txt = "\u2705 اتمسح " + str(len(got)) + " رسالة من شات " + (p.get("who") or str(chat))
+        if p.get("known") and (p["known"] - got):
+            txt += "\n\n" + WIPE_LEFT
+    else:
+        txt = WIPE_UNCONFIRMED
     if p.get("mid"):
         api("editMessageText", chat_id=p["owner"], message_id=p["mid"], text=txt)
     else:
