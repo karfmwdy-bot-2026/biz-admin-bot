@@ -1552,6 +1552,7 @@ def warn_or_mute(owner, u, uid, reason, text, place, chat, bc=None, reply_to=Non
         send_warn(chat, n, bc=bc, reply_to=reply_to)
     if n >= WARN_LIMIT and not muted_for(owner, uid):
         mute_add(owner, uid)
+        send_note(chat, "تم كتمه", bc=bc, reply_to=reply_to)
         mute_owner_note(owner, uid, u, place)
     return n
 
@@ -2749,12 +2750,13 @@ def handle_message(m):
                 _nm = uname_of(owner, tgt, (rep_.get("from") or {}).get("first_name", ""))
                 if _t in UNMUTE_WORDS:
                     mute_del(owner, tgt)
-                    _line = "\U0001F50A تم فك الكتم: "
+                    _line = "تم فك الكتم"
                 else:
                     mute_add(owner, tgt)
-                    _line = "\U0001F507 تم كتمه: "
+                    _line = "تم كتمه"
                 api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
-                send(owner, _line + _nm + "\nالـ ID: " + str(tgt))
+                send_note(chat["id"], _line, reply_to=m["message_id"])
+                send(owner, _line + ": " + _nm + "\nالـ ID: " + str(tgt))
             return
         if g_banned(uid):
             api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
@@ -2890,12 +2892,13 @@ def handle_business_message(m, edited=False):
             print("[biz] mute command from the owner", flush=True)
             if _t in UNMUTE_WORDS:
                 mute_del(owner, chat)
-                _line = "\U0001F50A تم فك الكتم: "
+                _line = "تم فك الكتم"
             else:
                 mute_add(owner, chat)
-                _line = "\U0001F507 تم كتمه: "
+                _line = "تم كتمه"
             api("deleteBusinessMessages", business_connection_id=bc, message_ids=[m["message_id"]])
-            send(owner, _line + uname_of(owner, chat, (m.get("chat") or {}).get("first_name", "")) +
+            send_note(chat, _line, bc=bc, reply_to=m["message_id"])
+            send(owner, _line + ": " + uname_of(owner, chat, (m.get("chat") or {}).get("first_name", "")) +
                  "\nالـ ID: " + str(chat))
         return
     if edited:
