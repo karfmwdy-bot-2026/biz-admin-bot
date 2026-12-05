@@ -1155,8 +1155,8 @@ def send_note(chat, line, bc=None, reply_to=None):
 
 
 def send_warn(chat, n, bc=None, reply_to=None):
-    """The violation warning in the quote-block style."""
-    return send_note(chat, "تحذير: عدم إرسال رسائل ممنوعة. التحذير رقم " + str(n), bc=bc, reply_to=reply_to)
+    """The violation warning: one short line, the number and the limit, nothing else."""
+    return send(chat, "\u26a0\ufe0f تحذير " + str(n) + ": عدم استخدام كلمات سب", bc=bc, reply_to=reply_to)
 
 
 def handle_inline(q):
