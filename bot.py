@@ -1156,7 +1156,7 @@ def send_note(chat, line, bc=None, reply_to=None):
 
 def send_warn(chat, n, bc=None, reply_to=None):
     """The violation warning in the quote-block style."""
-    return send_note(chat, "تحذير: عدم إرسال رسائل ممنوعة. تحذير " + str(n), bc=bc, reply_to=reply_to)
+    return send_note(chat, "تحذير: عدم إرسال رسائل ممنوعة. التحذير رقم " + str(n), bc=bc, reply_to=reply_to)
 
 
 def handle_inline(q):
@@ -1512,6 +1512,34 @@ def notify_violation(owner, u, uid, reason, text, place):
         send(owner, body)
     except Exception:
         pass
+    return n
+
+
+def muted_for(owner, uid):
+    """Is this customer muted for this owner? Read the list directly, not through CTX."""
+    c = db()
+    r = c.execute("SELECT 1 FROM items WHERE owner=? AND kind='muted' AND k=?", (owner, str(uid))).fetchone()
+    c.close()
+    return bool(r)
+
+
+def mute_owner_note(owner, uid, u, place):
+    """The mute is announced to the owner only, never in the customer's chat."""
+    nm = uname_of(owner, uid, (u or {}).get("first_name", ""))
+    un = (u or {}).get("username") or ""
+    send(owner, "\U0001F507 تم كتمه: " + nm + ((" (@" + un + ")") if un else "") +
+         "\nالـ ID: " + str(uid) + "\nالمكان: " + place)
+
+
+def warn_or_mute(owner, u, uid, reason, text, place, chat, bc=None, reply_to=None):
+    """A violation: warnings 1-3 go to the customer, the third one mutes him straight away,
+    and the mute notice goes to the owner only."""
+    n = notify_violation(owner, u, uid, reason, text, place)
+    if n <= WARN_LIMIT:
+        send_warn(chat, n, bc=bc, reply_to=reply_to)
+    if n >= WARN_LIMIT and not muted_for(owner, uid):
+        mute_add(owner, uid)
+        mute_owner_note(owner, uid, u, place)
     return n
 
 
@@ -2708,12 +2736,12 @@ def handle_message(m):
                 _nm = uname_of(owner, tgt, (rep_.get("from") or {}).get("first_name", ""))
                 if _t in UNMUTE_WORDS:
                     mute_del(owner, tgt)
-                    _line = "تم فك الكتم"
+                    _line = "\U0001F50A تم فك الكتم: "
                 else:
                     mute_add(owner, tgt)
-                    _line = "تم كتمه"
+                    _line = "\U0001F507 تم كتمه: "
                 api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
-                send_note(chat["id"], _line, reply_to=m["message_id"])
+                send(owner, _line + _nm + "\nالـ ID: " + str(tgt))
             return
         if g_banned(uid):
             api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
@@ -2728,11 +2756,8 @@ def handle_message(m):
         if flag("enabled", "1") and (is_muted(uid) or violates(m, text)):
             api("deleteMessage", chat_id=chat["id"], message_id=m["message_id"])
             if not is_muted(uid):
-                _n = notify_violation(owner, u, uid, violation(m, text) or "مخالفة", text, "الجروب")
-                if _n > WARN_LIMIT:
-                    mute_add(owner, uid)
-                else:
-                    send_warn(chat["id"], _n, reply_to=m["message_id"])
+                warn_or_mute(owner, u, uid, violation(m, text) or "مخالفة", text, "الجروب",
+                             chat["id"], reply_to=m["message_id"])
         conv = cur_reply(text)
         if conv:
             send_curmsgs(chat["id"], conv, reply_to=m["message_id"])
@@ -2852,12 +2877,13 @@ def handle_business_message(m, edited=False):
             print("[biz] mute command from the owner", flush=True)
             if _t in UNMUTE_WORDS:
                 mute_del(owner, chat)
-                _line = "تم فك الكتم"
+                _line = "\U0001F50A تم فك الكتم: "
             else:
                 mute_add(owner, chat)
-                _line = "تم كتمه"
+                _line = "\U0001F507 تم كتمه: "
             api("deleteBusinessMessages", business_connection_id=bc, message_ids=[m["message_id"]])
-            send_note(chat, _line, bc=bc, reply_to=m["message_id"])
+            send(owner, _line + uname_of(owner, chat, (m.get("chat") or {}).get("first_name", "")) +
+                 "\nالـ ID: " + str(chat))
         return
     if edited:
         old = c.execute("SELECT text FROM bmsgs WHERE bc=? AND chat=? AND mid=?", (bc, chat, m["message_id"])).fetchone()
@@ -2885,11 +2911,7 @@ def handle_business_message(m, edited=False):
     _v = violation(m, text)
     if _v:
         api("deleteBusinessMessages", business_connection_id=bc, message_ids=[m["message_id"]])
-        _n = notify_violation(owner, u, uid, _v, text, "شات البزنس")
-        if _n > WARN_LIMIT:
-            mute_add(owner, uid)
-        else:
-            send_warn(chat, _n, bc=bc, reply_to=m["message_id"])
+        warn_or_mute(owner, u, uid, _v, text, "شات البزنس", chat, bc=bc, reply_to=m["message_id"])
         return
     if new:
         send(chat, welcome_text(u), bc=bc, reply_to=m["message_id"])
